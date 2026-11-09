@@ -1,0 +1,74 @@
+import json
+
+from fastapi.testclient import TestClient
+
+from capital_compass import brokers
+from capital_compass.config import Settings
+from capital_compass.history import History
+from capital_compass.schemas import ModelPreference
+from capital_compass.web import create_app
+
+
+def test_model_choice_survives_restart_without_chat(tmp_path):
+    path = tmp_path / "history.sqlite3"
+    store = History(path)
+    selection = ModelPreference(provider="remote", model="my-deployment")
+    store.save_model_preference(selection)
+    assert History(path).model_preference() == selection
+    with TestClient(
+        create_app(Settings(history_db_path=path)), base_url="http://localhost"
+    ) as client:
+        assert client.get("/api/preferences/model").status_code == 403
+        headers = {"X-Session-Token": client.get("/api/session").json()["token"]}
+        assert (
+            client.get("/api/preferences/model", headers=headers).json() == selection.model_dump()
+        )
+        assert (
+            client.put(
+                "/api/preferences/model",
+                headers=headers,
+                json={"provider": "ollama", "model": "qwen3:4b"},
+            ).status_code
+            == 200
+        )
+    assert History(path).model_preference().model == "qwen3:4b"
+
+
+def test_legacy_broker_tokens_keep_working_and_names_are_saved_securely(monkeypatch):
+    storage = {"value": json.dumps({"legacy-item": "legacy-secret-token"})}
+    monkeypatch.setattr(brokers.keyring, "get_password", lambda *args: storage["value"])
+    monkeypatch.setattr(
+        brokers.keyring,
+        "set_password",
+        lambda service, username, value: storage.update(value=value),
+    )
+    broker = brokers.Broker(Settings())
+    assert broker._items() == {"legacy-item": "legacy-secret-token"}
+    assert broker.connections()[0]["name_available"] is False
+    calls = []
+
+    def post(path, payload):
+        calls.append(path)
+        if path == "item/public_token/exchange":
+            return {"item_id": "new-item", "access_token": "new-secret-token"}
+        if path == "item/get":
+            return {"item": {"institution_id": "ins_1"}}
+        if path == "institutions/get_by_id":
+            return {"institution": {"name": "Example Broker"}}
+        assert path == "item/remove"
+        return {}
+
+    monkeypatch.setattr(broker, "_post", post)
+    assert broker.exchange("public-token", "Link Broker", "ins_2") == 2
+    restored = brokers.Broker(Settings())
+    assert restored.connections()[1]["name"] == "Link Broker"
+    assert "secret-token" not in json.dumps(restored.connections())
+    monkeypatch.setattr(restored, "_post", post)
+    assert restored.refresh_connections()[0]["name"] == "Example Broker"
+    assert "investments/holdings/get" not in calls
+    again = brokers.Broker(Settings())
+    assert again.connections()[0]["name"] == "Example Broker"
+    assert again._items()["legacy-item"] == "legacy-secret-token"
+    monkeypatch.setattr(again, "_post", post)
+    again.disconnect()
+    assert brokers.Broker(Settings()).connections() == []

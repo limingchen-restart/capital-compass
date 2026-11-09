@@ -1,0 +1,408 @@
+import json
+
+import pytest
+
+from capital_compass import agent
+from capital_compass.config import Settings
+from capital_compass.schemas import ResearchRequest
+
+
+def call(name, args, call_id="call1"):
+    return {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {
+                "id": call_id,
+                "type": "function",
+                "function": {"name": name, "arguments": json.dumps(args)},
+            }
+        ],
+    }
+
+
+def report(sources=None):
+    return {
+        "summary": "Research complete.",
+        "suggestions": []
+        if sources is None
+        else [
+            {
+                "symbol": "VTI",
+                "action": "research",
+                "rationale": "Review diversification.",
+                "risks": ["Market risk"],
+                "source_ids": sources,
+            }
+        ],
+        "limitations": ["Tax situation unknown."],
+    }
+
+
+def fake_provider(monkeypatch, responses):
+    class FakeProvider:
+        def __init__(self, *args):
+            pass
+
+        def validate_model(self, model):
+            pass
+
+        def complete(self, model, messages, tools):
+            self.messages = messages
+            return next(responses)
+
+    monkeypatch.setattr(agent, "Provider", FakeProvider)
+
+
+def request(**kwargs):
+    return ResearchRequest(model="test", question="Research VTI", **kwargs)
+
+
+def test_remote_requires_consent_before_any_provider_call(monkeypatch):
+    monkeypatch.setattr(agent, "Provider", lambda *args: pytest.fail("Consent bypassed"))
+    with pytest.raises(ValueError, match="consent"):
+        agent.Agent(Settings()).run(request(provider="remote", include_portfolio=True))
+
+
+def test_quote_and_validated_report(monkeypatch):
+    fake_provider(
+        monkeypatch,
+        iter(
+            [
+                call("yahoo_quote", {"symbol": "VTI"}),
+                call("submit_report", report(["s1_1"])),
+            ]
+        ),
+    )
+    monkeypatch.setattr(agent.tools, "quote", lambda symbol: {"symbol": symbol, "close": 100})
+    result = agent.Agent(Settings()).run(request())
+    assert result["report"]["suggestions"][0]["action"] == "research"
+    assert result["evidence"]["s1_1"]["data"]["close"] == 100
+    assert result["run_id"]
+
+
+def test_progress_tracks_real_stages_without_model_reasoning_or_private_inputs(monkeypatch):
+    first = call("yahoo_quote", {"symbol": "VTI"})
+    first["reasoning_content"] = "private model reasoning"
+    fake_provider(monkeypatch, iter([first, call("submit_report", report(["s1_1"]))]))
+    monkeypatch.setattr(
+        agent.tools, "quote", lambda symbol: {"symbol": symbol, "private-data": "not for activity"}
+    )
+    events = []
+    agent.Agent(Settings()).run(
+        ResearchRequest(model="test", question="private question"),
+        progress=lambda stage, message: events.append((stage, message)),
+    )
+    stages = [stage for stage, message in events]
+    assert stages == [
+        "preparing",
+        "model",
+        "model_complete",
+        "tool",
+        "tool_complete",
+        "model",
+        "model_complete",
+        "report",
+    ]
+    assert "step 1 of" in events[1][1]
+    assert "Yahoo" in events[3][1]
+    assert "private" not in json.dumps(events)
+    assert "not for activity" not in json.dumps(events)
+
+
+def test_unknown_source_is_not_accepted(monkeypatch):
+    fake_provider(
+        monkeypatch,
+        iter(
+            [
+                call("yahoo_quote", {"symbol": "VTI"}),
+                call("submit_report", report(["fake"])),
+                call("submit_report", report(["fake"])),
+            ]
+        ),
+    )
+    monkeypatch.setattr(agent.tools, "quote", lambda symbol: {"close": 100})
+    with pytest.raises(ValueError, match="step limit"):
+        agent.Agent(Settings(max_agent_steps=3)).run(request())
+
+
+def test_unauthorized_search_not_executed(monkeypatch):
+    fake_provider(
+        monkeypatch,
+        iter(
+            [
+                call("web_search", {"symbol": "VTI", "topic": "news"}),
+                call("yahoo_quote", {"symbol": "VTI"}),
+                call("submit_report", report()),
+            ]
+        ),
+    )
+    monkeypatch.setattr(agent.tools, "search", lambda *args: pytest.fail("Search unauthorized"))
+    monkeypatch.setattr(agent.tools, "quote", lambda symbol: {"close": 100})
+    result = agent.Agent(Settings()).run(request())
+    assert all(source["tool"] != "web_search" for source in result["evidence"].values())
+
+
+def test_failed_quote_not_evidence(monkeypatch):
+    fake_provider(
+        monkeypatch,
+        iter(
+            [
+                call("yahoo_quote", {"symbol": "VTI"}),
+                call("submit_report", report()),
+            ]
+        ),
+    )
+
+    def fail(symbol):
+        raise ValueError("Unavailable")
+
+    monkeypatch.setattr(agent.tools, "quote", fail)
+    result = agent.Agent(Settings()).run(request())
+    assert result["evidence"] == {}
+    assert result["tool_errors"][0]["tool"] == "yahoo_quote"
+
+
+def test_portfolio_only_fetched_with_opt_in(monkeypatch):
+    monkeypatch.setattr(agent, "Broker", lambda *args: pytest.fail("Portfolio accessed"))
+    fake_provider(
+        monkeypatch,
+        iter(
+            [
+                call("yahoo_quote", {"symbol": "VTI"}),
+                call("submit_report", report()),
+            ]
+        ),
+    )
+    monkeypatch.setattr(agent.tools, "quote", lambda symbol: {"close": 100})
+    assert "portfolio" not in agent.Agent(Settings()).run(request())["evidence"]
+
+
+def test_authorized_portfolio_included(monkeypatch):
+    class FakeBroker:
+        def __init__(self, settings):
+            pass
+
+        def holdings(self):
+            return {"holdings": [{"symbol": "VTI", "value": 123}]}
+
+    monkeypatch.setattr(agent, "Broker", FakeBroker)
+    fake_provider(
+        monkeypatch,
+        iter(
+            [
+                call("yahoo_quote", {"symbol": "VTI"}),
+                call("submit_report", report(["portfolio"])),
+            ]
+        ),
+    )
+    monkeypatch.setattr(agent.tools, "quote", lambda symbol: {"close": 100})
+    result = agent.Agent(Settings()).run(request(include_portfolio=True))
+    assert result["evidence"]["portfolio"]["data"]["holdings"][0]["value"] == 123
+
+
+def test_search_query_is_constructed_not_free_text(monkeypatch):
+    fake_provider(
+        monkeypatch,
+        iter(
+            [
+                call("web_search", {"symbol": "VTI", "topic": "news"}),
+                call("submit_report", report(["s1_1"])),
+            ]
+        ),
+    )
+    queries = []
+    monkeypatch.setattr(agent.tools, "search", lambda settings, query: queries.append(query) or {})
+    agent.Agent(Settings()).run(request(consent_search=True))
+    assert queries == ["VTI news"]
+
+
+def test_no_data_report_requires_real_tool_attempt_and_recovers(monkeypatch):
+    future_report = {
+        "summary": "The current date is in the future; no data is available.",
+        "suggestions": [],
+        "limitations": ["Date is beyond training cutoff."],
+    }
+    fake_provider(
+        monkeypatch,
+        iter(
+            [
+                call("submit_report", future_report),
+                call("yahoo_quote", {"symbol": "VTI"}),
+                call("submit_report", report(["s2_1"])),
+            ]
+        ),
+    )
+    monkeypatch.setattr(
+        agent.tools,
+        "quote",
+        lambda symbol: {"symbol": symbol, "close": 100, "price_as_of": "2026-11-06T00:00:00-05:00"},
+    )
+    result = agent.Agent(Settings()).run(request())
+    assert result["report"]["summary"] == "Research complete."
+    assert "first call yahoo_quote" in result["tool_errors"][0]["error"]
+    assert result["evidence"]["s2_1"]["data"]["price_as_of"].startswith("2026-11-06")
+
+
+def test_invalid_quote_and_unauthorized_search_do_not_count_as_data_attempt(monkeypatch):
+    fake_provider(
+        monkeypatch,
+        iter(
+            [
+                call("yahoo_quote", {"symbol": "invalid symbol"}),
+                call("web_search", {"symbol": "VTI", "topic": "news"}),
+                call("submit_report", report()),
+            ]
+        ),
+    )
+    monkeypatch.setattr(agent.tools, "quote", lambda *args: pytest.fail("Invalid ticker used"))
+    with pytest.raises(ValueError, match="step limit"):
+        agent.Agent(Settings(max_agent_steps=3)).run(request())
+
+
+def test_runtime_date_context_is_authoritative_and_timezone_explicit(monkeypatch):
+    from datetime import UTC, datetime
+
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 11, 8, 4, 0, tzinfo=UTC)
+
+    monkeypatch.setattr(agent, "datetime", FixedClock)
+    seen = []
+
+    class Provider:
+        def __init__(self, *args):
+            pass
+
+        def validate_model(self, model):
+            pass
+
+        def complete(self, model, messages, tools):
+            seen.append(messages[1]["content"])
+            return (
+                call("yahoo_quote", {"symbol": "VTI"})
+                if len(seen) == 1
+                else call("submit_report", report())
+            )
+
+    monkeypatch.setattr(agent, "Provider", Provider)
+    monkeypatch.setattr(agent.tools, "quote", lambda symbol: {"close": 100})
+    agent.Agent(Settings()).run(request())
+    context = json.loads(seen[0])
+    assert context["current_date"] == "2026-11-08"
+    assert context["current_date_timezone"] == "UTC"
+    assert context["current_datetime_utc"].startswith("2026-11-08T04:00")
+    assert context["local_date"]
+    assert "later than your training cutoff" in agent.SYSTEM
+
+
+def test_general_comparison_without_personal_details_preserves_assumptions_and_consent(monkeypatch):
+    messages_seen = []
+    responses = iter(
+        [
+            call("yahoo_quote", {"symbol": "VTI"}),
+            call(
+                "submit_report",
+                {
+                    "summary": "General comparison using a hypothetical long-term diversification goal.",
+                    "suggestions": [
+                        {
+                            "symbol": "VTI",
+                            "action": "research",
+                            "rationale": "Research broad stock exposure; this is not a personal buy instruction.",
+                            "risks": ["Equity market risk"],
+                            "source_ids": ["s1_1"],
+                        }
+                    ],
+                    "limitations": [
+                        "Tax status and holdings unknown; personal suitability not established."
+                    ],
+                },
+            ),
+        ]
+    )
+
+    class Provider:
+        def __init__(self, *args):
+            pass
+
+        def validate_model(self, model):
+            pass
+
+        def complete(self, model, messages, tools):
+            messages_seen.append(messages[1]["content"])
+            return next(responses)
+
+    monkeypatch.setattr(agent, "Provider", Provider)
+    monkeypatch.setattr(agent, "Broker", lambda *args: pytest.fail("Portfolio not authorized"))
+    monkeypatch.setattr(agent.tools, "quote", lambda symbol: {"symbol": symbol, "close": 100})
+    result = agent.Agent(Settings()).run(request(risk_tolerance="low", horizon_years=7))
+    context = json.loads(messages_seen[0])
+    assert context["portfolio_included"] is False
+    assert context["risk_tolerance"] == "low"
+    assert context["horizon_years"] == 7
+    assert result["report"]["suggestions"][0]["action"] == "research"
+    assert "hypothetical" in result["report"]["summary"]
+    assert "personal suitability not established" in result["report"]["limitations"][0]
+    assert "Personal details are optional" in agent.SYSTEM
+
+
+def test_report_validation_feedback_enables_repair_without_leaking_inputs(monkeypatch, caplog):
+    malformed = report(["s1_1"])
+    malformed["suggestions"][0]["action"] = "compare"
+    malformed["suggestions"][0]["risks"] = "PRIVATE-PORTFOLIO-VALUE"
+    malformed["PRIVATE-EXTRA-FIELD"] = "PRIVATE-INPUT"
+    replies = iter(
+        [
+            call("yahoo_quote", {"symbol": "VTI"}),
+            call("submit_report", malformed),
+            call("submit_report", report(["s1_1"])),
+        ]
+    )
+    feedback_seen = []
+
+    class Provider:
+        def __init__(self, *args):
+            pass
+
+        def validate_model(self, model):
+            pass
+
+        def complete(self, model, messages, tools):
+            if messages[-1]["role"] == "tool":
+                feedback_seen.append(json.loads(messages[-1]["content"]))
+            return next(replies)
+
+    monkeypatch.setattr(agent, "Provider", Provider)
+    monkeypatch.setattr(agent.tools, "quote", lambda symbol: {"close": 100})
+    result = agent.Agent(Settings()).run(request())
+    feedback = feedback_seen[-1]
+    fields = {issue["field"]: issue for issue in feedback["validation_issues"]}
+    assert fields["suggestions.0.action"]["type"] == "literal_error"
+    assert "research" in fields["suggestions.0.action"]["message"]
+    assert fields["suggestions.0.risks"]["type"] == "list_type"
+    assert fields["<unknown_field>"]["type"] == "extra_forbidden"
+    assert feedback["valid_source_ids"] == ["s1_1"]
+    assert "PRIVATE" not in json.dumps(feedback)
+    assert "PRIVATE" not in caplog.text
+    assert "suggestions.0.action" in caplog.text
+    assert result["report"]["suggestions"][0]["action"] == "research"
+
+
+def test_repeated_invalid_report_surfaces_fields_at_step_limit(monkeypatch):
+    malformed = report(["s1_1"])
+    malformed["limitations"] = "not an array"
+    fake_provider(
+        monkeypatch,
+        iter(
+            [
+                call("yahoo_quote", {"symbol": "VTI"}),
+                call("submit_report", malformed),
+                call("submit_report", malformed),
+            ]
+        ),
+    )
+    monkeypatch.setattr(agent.tools, "quote", lambda symbol: {"close": 100})
+    with pytest.raises(ValueError, match=r"Invalid fields: limitations \(list_type\)"):
+        agent.Agent(Settings(max_agent_steps=3)).run(request())
