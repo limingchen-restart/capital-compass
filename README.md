@@ -8,6 +8,24 @@ stocks, ETFs, mutual funds and index benchmarks and produce **consider-buy,
 consider-sell, hold or research** suggestions. It cannot place orders. Suggestions
 are model-generated research, not validated personalized financial advice.
 
+## License, financial risk, and privacy
+
+Project code is offered under [Apache-2.0](LICENSE). Dependencies, model
+weights, market data, broker data and search content retain their own licenses
+and terms; the project license does not grant rights to redistribute them.
+
+* [Financial-risk notice](src/capital_compass/static/FINANCIAL_RISK_NOTICE.md)
+* [Privacy notice](src/capital_compass/static/PRIVACY_NOTICE.md)
+* [Release rights, dependency licenses and service-terms review](RELEASE_REVIEW.md)
+* [Installed dependency-license snapshot](DEPENDENCY_LICENSES.csv)
+
+The web UI links to both notices without requiring session authentication.
+They describe the current local, single-user, read-only application, not a
+hosted service or future trading/tax features. They do not certify legal compliance.
+In particular, Yahoo automated access/commercial data reuse and the LGPL
+runtime dependency require review before distributing a commercial or bundled
+product. Confirm contributor rights and any employer approvals before publishing.
+
 ## Roadmap
 
 The current release is **read-only**. These are planned capabilities, not

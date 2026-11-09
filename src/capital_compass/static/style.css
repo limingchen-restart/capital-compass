@@ -50,6 +50,7 @@ input[type=checkbox] { accent-color: var(--accent); margin: 3px 0 0; }
 .consent { border-top: 1px solid var(--line); padding-top: 12px; margin-top: 12px; }
 .footnote { text-align: center; color: #7c8b99; font-size: .7rem; margin: 10px 0 0; }
 .footnote span { margin-left: 12px; }
+.footnote a { color: #526f7b; margin-left: 6px; }
 .status { font-size: .79rem; color: #536e79; line-height: 1.5; margin: 8px 0; }
 .status:empty { display: none; }
 .status.error { color: #a63c3c; }

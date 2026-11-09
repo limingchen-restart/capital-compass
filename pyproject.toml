@@ -6,6 +6,8 @@ build-backend = "hatchling.build"
 name = "capital-compass"
 version = "0.1.0"
 description = "CapitalCompass: investment research with local and remote models"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = [
   "fastapi>=0.115,<1",

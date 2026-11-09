@@ -133,6 +133,16 @@ def create_app(
     def index():
         return FileResponse(STATIC / "index.html")
 
+    @app.get("/notices/{notice}")
+    def public_notice(notice: str):
+        files = {
+            "financial-risk": "FINANCIAL_RISK_NOTICE.md",
+            "privacy": "PRIVACY_NOTICE.md",
+        }
+        if notice not in files:
+            raise HTTPException(404, "Notice not found.")
+        return FileResponse(STATIC / files[notice], media_type="text/plain; charset=utf-8")
+
     @app.get("/api/session")
     def session():
         return {"token": token, "plaid_environment": configuration.snapshot().plaid_env}

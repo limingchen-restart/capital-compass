@@ -1,0 +1,63 @@
+package,version,scope,direct,declared_license,review_note
+annotated-doc,0.0.5,runtime,no,MIT,Installed metadata only; not a full source/native license audit.
+annotated-types,0.8.0,runtime,no,MIT,Installed metadata only; not a full source/native license audit.
+anyio,4.15.1,runtime,no,MIT,Installed metadata only; not a full source/native license audit.
+azure-core,1.41.0,runtime,no,MIT,Installed metadata only; not a full source/native license audit.
+azure-identity,1.27.0,runtime,yes,MIT,Installed metadata only; not a full source/native license audit.
+beautifulsoup4,4.15.0,runtime,no,MIT License,Installed metadata only; not a full source/native license audit.
+certifi,2026.10.23,runtime,no,MPL-2.0,MPL-2.0 metadata; covered-file source/notice obligations may apply.
+cffi,2.1.1,runtime,no,MIT-0,Installed metadata only; not a full source/native license audit.
+charset-normalizer,3.5.2,runtime,no,MIT,Installed metadata only; not a full source/native license audit.
+click,8.5.0,runtime,no,BSD-3-Clause,Installed metadata only; not a full source/native license audit.
+colorama,0.4.6,runtime,no,License :: OSI Approved :: BSD License,Installed metadata only; not a full source/native license audit.
+cryptography,50.0.2,runtime,no,Apache-2.0 OR BSD-3-Clause,Review bundled native notices as well as Python-package metadata.
+curl-cffi,0.17.0,runtime,no,MIT,Top-level label does not cover complete native dependency inventory.
+fastapi,0.162.0,runtime,yes,MIT,Installed metadata only; not a full source/native license audit.
+frozendict,2.5.1,runtime,no,LGPL-3.0-only,LGPLv3 license text inspected; assess LGPL obligations for bundled distribution.
+h11,0.16.0,runtime,no,MIT,Installed metadata only; not a full source/native license audit.
+hatchling,1.33.0,build/test,yes,MIT,Installed metadata only; not a full source/native license audit.
+httpcore,1.0.9,runtime,no,BSD-3-Clause,Installed metadata only; not a full source/native license audit.
+httpx,0.28.1,runtime,yes,BSD-3-Clause,Installed metadata only; not a full source/native license audit.
+idna,3.20,runtime,no,BSD-3-Clause,Installed metadata only; not a full source/native license audit.
+jaraco-classes,3.4.0,runtime,no,License :: OSI Approved :: MIT License,Installed metadata only; not a full source/native license audit.
+jaraco-context,6.1.2,runtime,no,MIT,Installed metadata only; not a full source/native license audit.
+jaraco-functools,4.6.0,runtime,no,MIT,Installed metadata only; not a full source/native license audit.
+keyring,25.7.0,runtime,yes,MIT,Installed metadata only; not a full source/native license audit.
+markdown-it-py,4.2.0,runtime,no,License :: OSI Approved :: MIT License,Installed metadata only; not a full source/native license audit.
+mdurl,0.1.2,runtime,no,License :: OSI Approved :: MIT License,Installed metadata only; not a full source/native license audit.
+more-itertools,11.2.1,runtime,no,MIT,Installed metadata only; not a full source/native license audit.
+msal,1.39.0,runtime,no,MIT,Installed metadata only; not a full source/native license audit.
+msal-extensions,1.3.1,runtime,no,MIT License,Installed metadata only; not a full source/native license audit.
+multitasking,0.0.13,runtime,no,Apache,Installed metadata only; not a full source/native license audit.
+numpy,2.5.4,runtime,no,BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0,Composite metadata; review bundled native license files for exact wheel.
+opentelemetry-api,1.45.2,runtime,no,Apache-2.0,Installed metadata only; not a full source/native license audit.
+pandas,3.1.0,runtime,no,BSD-3-Clause,Installed metadata only; not a full source/native license audit.
+peewee,4.5.3,runtime,no,UNKNOWN,Metadata ambiguous; installed LICENSE inspected and contains MIT grant.
+platformdirs,4.14.2,runtime,no,MIT,Installed metadata only; not a full source/native license audit.
+protobuf,7.36.2,runtime,no,3-Clause BSD License,Installed metadata only; not a full source/native license audit.
+pycparser,3.12,runtime,no,BSD-3-Clause,Installed metadata only; not a full source/native license audit.
+pydantic,2.14.2,runtime,no,MIT,Installed metadata only; not a full source/native license audit.
+pydantic-core,2.50.2,runtime,no,MIT,Installed metadata only; not a full source/native license audit.
+pydantic-settings,2.16.2,runtime,yes,MIT,Installed metadata only; not a full source/native license audit.
+pygments,2.21.0,runtime,no,BSD-2-Clause,Installed metadata only; not a full source/native license audit.
+pyjwt,2.15.1,runtime,no,MIT,Installed metadata only; not a full source/native license audit.
+pytest,9.2.0,build/test,yes,MIT,Installed metadata only; not a full source/native license audit.
+python-dateutil,3.0.0,runtime,no,Dual License,Installed LICENSE inspected: Apache-2.0 contributions and legacy BSD-3-Clause material; retain applicable notices.
+python-dotenv,1.2.4,runtime,no,BSD-3-Clause,Installed metadata only; not a full source/native license audit.
+pytz,2026.6,runtime,no,MIT,Installed metadata only; not a full source/native license audit.
+pywin32-ctypes,0.2.3,runtime,no,BSD-3-Clause,Installed metadata only; not a full source/native license audit.
+requests,2.34.2,runtime,no,Apache-2.0,Installed metadata only; not a full source/native license audit.
+rich,15.0.0,runtime,no,MIT,Installed metadata only; not a full source/native license audit.
+ruff,0.17.3,build/test,yes,MIT,Installed metadata only; not a full source/native license audit.
+shellingham,1.5.4,runtime,no,ISC License,Installed metadata only; not a full source/native license audit.
+six,1.17.0,runtime,no,MIT,Installed metadata only; not a full source/native license audit.
+soupsieve,3.0.4,runtime,no,MIT,Installed metadata only; not a full source/native license audit.
+starlette,1.10.0,runtime,no,BSD-3-Clause,Installed metadata only; not a full source/native license audit.
+typer,0.27.3,runtime,yes,MIT,Installed metadata only; not a full source/native license audit.
+typing-extensions,4.16.0,runtime,no,PSF-2.0,Installed metadata only; not a full source/native license audit.
+typing-inspection,0.4.4,runtime,no,MIT,Installed metadata only; not a full source/native license audit.
+tzdata,2026.6,runtime,no,Apache-2.0,Installed metadata only; not a full source/native license audit.
+urllib3,2.8.0,runtime,no,MIT,Installed metadata only; not a full source/native license audit.
+uvicorn,0.54.0,runtime,yes,BSD-3-Clause,Installed metadata only; not a full source/native license audit.
+websockets,17.4,runtime,no,BSD-3-Clause,Installed metadata only; not a full source/native license audit.
+yfinance,0.2.66,runtime,yes,Apache,Apache software license does not grant Yahoo data/service rights.
