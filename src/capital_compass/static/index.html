@@ -51,7 +51,9 @@
             <label class="tool-check"><input id="search-consent" type="checkbox"> Web search</label>
             <label class="tool-check" title="Shorten history and large evidence only for this message; saved data is unchanged"><input id="compact-context" type="checkbox"> Compact context</label>
           </div>
-          <button id="submit" class="primary" type="submit">Send message <span aria-hidden="true">&#8593;</span></button>
+          <button id="submit" class="send-button" type="submit" aria-label="Send message" title="Send message" aria-busy="false">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 19V5m-6 6 6-6 6 6"/></svg>
+          </button>
         </div>
         <label id="remote-consent-row" class="consent" hidden><input id="remote-consent" type="checkbox"> Allow this conversation and any included financial information to be sent to the configured remote model.</label>
       </form>

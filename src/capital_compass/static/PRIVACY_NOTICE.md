@@ -35,6 +35,15 @@ not implemented in this release.
 * Chat requests, reports and evidence are stored in SQLite. The default Windows
   path is `%LOCALAPPDATA%\FinanceAgent\history.sqlite3`, retained for compatibility
   with the previous project name. `HISTORY_DB_PATH` can change the location.
+* Web research also saves execution checkpoints in that database, including
+  intermediate model-facing messages, tool arguments/results, portfolio snapshots,
+  non-secret execution configuration, counters and pending actions. The execution
+  state manager also retains harness plan versions and per-attempt model/tool
+  records with timestamps, status, results and sanitized errors. The authenticated
+  execution viewer/API can display these records, including financial tool data. Failed runs
+  can therefore retain financial data even without a completed report. These
+  checkpoints support explicit resume and are deleted with their conversation.
+  Separate provider reasoning fields and API/broker credentials are not checkpointed.
 * The history database is not encrypted by the app. There is no automatic
   expiration of chats. Protect it with OS permissions, disk encryption and
   appropriate backup controls.
@@ -116,6 +125,9 @@ information. Review the terms for your exact provider/account configuration:
 * Stop prevents further agent steps and cancels the pending model request.
   It does not undo data already sent. An existing read-only data request may
   finish in the background, and a provider may continue processing or billing.
+  Stopped runs cannot resume. Explicitly resuming a failed/interrupted run reuses
+  saved evidence and original permissions; evidence may be stale and an unfinished
+  read-only request may be sent again.
 
 ## Logs, maintainers and hosted deployments
 

@@ -1,7 +1,9 @@
 import json
 import math
+from collections.abc import Callable
 from copy import deepcopy
 
+from capital_compass.execution import ContextSnapshot
 from capital_compass.schemas import Report
 
 HISTORY_CHAR_BUDGET = 24000
@@ -110,6 +112,42 @@ class ContextManager:
             self.messages.extend(pair)
         self._update_notice()
 
+    def snapshot(self) -> ContextSnapshot:
+        indices = {id(message): index for index, message in enumerate(self.messages)}
+        return ContextSnapshot(
+            messages=deepcopy(self.messages),
+            history_pairs=[[indices[id(message)] for message in pair] for pair in self.history_pairs],
+            notice_index=indices[id(self.notice)] if self.notice is not None else None,
+            compacted_indices=[indices[key] for key in self._compacted if key in indices],
+            omitted_history=self.omitted_history,
+            omitted_exchanges=self.omitted_exchanges,
+            shortened_messages=self.shortened_messages,
+            reduced_evidence=self.reduced_evidence,
+            last_usage=deepcopy(self.last_usage),
+        )
+
+    def restore(self, snapshot: ContextSnapshot):
+        messages = deepcopy(snapshot.messages)
+        indices = [index for pair in snapshot.history_pairs for index in pair]
+        indices.extend(snapshot.compacted_indices)
+        if snapshot.notice_index is not None:
+            indices.append(snapshot.notice_index)
+        if (
+            not messages or messages[0].get("role") != "system"
+            or any(index < 0 or index >= len(messages) for index in indices)
+            or any(len(pair) != 2 for pair in snapshot.history_pairs)
+        ):
+            raise ValueError("Saved execution context is invalid; start a new message.")
+        self.messages = messages
+        self.history_pairs = [[messages[index] for index in pair] for pair in snapshot.history_pairs]
+        self.notice = messages[snapshot.notice_index] if snapshot.notice_index is not None else None
+        self._compacted = {id(messages[index]): messages[index] for index in snapshot.compacted_indices}
+        self.omitted_history = snapshot.omitted_history
+        self.omitted_exchanges = snapshot.omitted_exchanges
+        self.shortened_messages = snapshot.shortened_messages
+        self.reduced_evidence = snapshot.reduced_evidence
+        self.last_usage = deepcopy(snapshot.last_usage)
+
     def _update_notice(self):
         parts = []
         if self.omitted_history:
@@ -191,14 +229,28 @@ class ContextManager:
         self._update_notice()
         return True
 
-    def fit(self, tools: list[dict], *, force: bool = False) -> dict:
-        before = estimate_tokens(self.messages, tools)
+    def fit(
+        self,
+        tools: list[dict],
+        *,
+        force: bool = False,
+        message_transform: Callable[[list[dict]], list[dict]] | None = None,
+    ) -> dict:
+        def size():
+            messages = (
+                message_transform(self.wire_messages())
+                if message_transform is not None
+                else self.messages
+            )
+            return estimate_tokens(messages, tools)
+
+        before = size()
         target = self.input_budget
         if force:
             target = min(target, max(1, math.floor(before * 0.7)))
         if self.compact_requested or force or before > target:
             self._compact_history()
-        while estimate_tokens(self.messages, tools) > target and self.history_pairs:
+        while size() > target and self.history_pairs:
             pair = self.history_pairs.pop(0)
             self.messages[:] = [
                 message for message in self.messages if all(message is not item for item in pair)
@@ -206,15 +258,15 @@ class ContextManager:
             self.omitted_history += 1
             self._update_notice()
         for string_limit, list_limit in [(2000, 20), (600, 8), (160, 3)]:
-            if estimate_tokens(self.messages, tools) <= target and not (
+            if size() <= target and not (
                 (self.compact_requested or force) and string_limit == 2000
             ):
                 break
             self._compact_evidence(string_limit, list_limit)
             self._compact_assistant_text(string_limit)
-        while estimate_tokens(self.messages, tools) > target and self._drop_oldest_exchange():
+        while size() > target and self._drop_oldest_exchange():
             pass
-        after = estimate_tokens(self.messages, tools)
+        after = size()
         if after > self.input_budget:
             raise ValueError(
                 "Model context cannot fit the system instructions, tool schemas, current "

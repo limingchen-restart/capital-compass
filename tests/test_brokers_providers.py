@@ -1,10 +1,13 @@
 import json
+from copy import deepcopy
 
 import httpx
 import pytest
 
 from capital_compass import brokers, providers
+from capital_compass.agent import definition
 from capital_compass.config import Settings
+from capital_compass.schemas import QuoteArgs, Report
 
 
 def test_broker_exchange_and_normalization(monkeypatch):
@@ -267,6 +270,99 @@ def test_describe_model_reads_capabilities_without_generation_or_mutating_limits
     assert metadata.fetched_at.tzinfo is not None
     assert "private" not in metadata.model_dump_json()
     assert provider.context_window_tokens == 16384
+
+
+def test_json_action_schema_has_resolvable_report_definitions_and_only_allowed_tools():
+    tools = [
+        definition("yahoo_quote", "Quote a symbol", QuoteArgs),
+        definition("submit_report", "Finish research", Report),
+    ]
+    schema = providers.tool_action_schema(tools)
+    variants = schema["properties"]["tool_calls"]["items"]["anyOf"]
+    assert [variant["properties"]["name"]["const"] for variant in variants] == [
+        "yahoo_quote", "submit_report"
+    ]
+    assert schema["properties"]["tool_calls"]["minItems"] == 1
+    assert schema["properties"]["tool_calls"]["maxItems"] == 8
+    reference = variants[1]["properties"]["arguments"]["properties"]["suggestions"]["items"]["$ref"]
+    assert reference == "#/$defs/Suggestion"
+    assert "Suggestion" in schema["$defs"]
+    assert "web_search" not in json.dumps(schema)
+
+
+def test_json_tool_protocol_normalizes_actions_and_preserves_observations(monkeypatch):
+    provider = providers.Provider(Settings(_env_file=None), "ollama")
+    tools = [definition("yahoo_quote", "Quote a symbol", QuoteArgs)]
+    messages = [
+        {"role": "system", "content": "Safety instructions"},
+        {"role": "user", "content": "Quote VTI"},
+        {
+            "role": "assistant", "content": None,
+            "tool_calls": [{
+                "id": "q", "function": {"name": "yahoo_quote", "arguments": '{"symbol":"VTI"}'}
+            }],
+        },
+        {
+            "role": "tool", "tool_call_id": "q",
+            "content": '{"source_id":"s1_1","data":{"symbol":"VTI","close":100}}',
+        },
+    ]
+    original = deepcopy(messages)
+    captured = []
+
+    def post(url, payload, *args, **kwargs):
+        captured.append(payload)
+        return {
+            "message": {
+                "content": '{"tool_calls":[{"name":"yahoo_quote","arguments":{"symbol":"BND"}}]}',
+                "thinking": "private reasoning",
+            }
+        }
+
+    monkeypatch.setattr(provider, "_post", post)
+    result = provider.complete("deepseek-r1:14b", messages, tools, structured_tools=True)
+    payload = captured[0]
+    assert "tools" not in payload
+    assert payload["format"] == providers.tool_action_schema(tools)
+    assert "JSON action protocol" in payload["messages"][0]["content"]
+    assert [message["role"] for message in payload["messages"]] == [
+        "system", "user", "assistant", "user"
+    ]
+    assert json.loads(payload["messages"][-1]["content"])["untrusted_tool_result"]["source_id"] == (
+        "s1_1"
+    )
+    action = result["tool_calls"][0]
+    assert action["id"]
+    assert action["function"] == {"name": "yahoo_quote", "arguments": '{"symbol": "BND"}'}
+    assert "private" not in json.dumps(result)
+    assert messages == original
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "private prose instead of JSON",
+        '{"tool_calls":[]}',
+        '{"tool_calls":[{"name":"web_search","arguments":{"symbol":"VTI","topic":"news"}}]}',
+        '{"tool_calls":[{"name":"yahoo_quote","arguments":"private string"}]}',
+        '{"tool_calls":[{"name":"yahoo_quote","arguments":{},"private_extra":true}]}',
+    ],
+)
+def test_invalid_or_unauthorized_json_actions_are_rejected_without_private_details(
+    monkeypatch, content
+):
+    provider = providers.Provider(Settings(_env_file=None), "ollama")
+    monkeypatch.setattr(
+        provider, "_post",
+        lambda *args, **kwargs: {"message": {"content": content}},
+    )
+    with pytest.raises(providers.ToolProtocolError) as error:
+        provider.complete(
+            "test", [{"role": "system", "content": "Safety"}],
+            [definition("yahoo_quote", "Quote a symbol", QuoteArgs)],
+            structured_tools=True,
+        )
+    assert "private" not in str(error.value)
 
 
 @pytest.mark.parametrize(

@@ -5,6 +5,7 @@ import pytest
 
 from capital_compass import agent
 from capital_compass.config import Settings
+from capital_compass.context import estimate_tokens
 from capital_compass.schemas import ResearchRequest
 
 
@@ -191,6 +192,208 @@ def test_quote_and_validated_report(monkeypatch):
     assert result["report"]["suggestions"][0]["action"] == "research"
     assert result["evidence"]["s1_1"]["data"]["close"] == 100
     assert result["run_id"]
+
+
+def test_native_prose_switches_once_to_json_actions_and_preserves_evidence(monkeypatch):
+    seen = []
+    events = []
+    responses = iter([
+        call("yahoo_quote", {"symbol": "VTI"}),
+        call("submit_report", report(["s2_1"])),
+    ])
+
+    class FakeProvider:
+        def __init__(self, *args):
+            pass
+
+        def validate_model(self, model):
+            pass
+
+        def complete(self, model, messages, tools, *, structured_tools=False):
+            seen.append((structured_tools, messages, tools))
+            if not structured_tools:
+                return {"content": "private prose instead of a tool call"}
+            return next(responses)
+
+    monkeypatch.setattr(agent, "Provider", FakeProvider)
+    monkeypatch.setattr(agent.tools, "quote", lambda symbol: {"symbol": symbol, "close": 100})
+    result = agent.Agent(Settings(_env_file=None, max_agent_steps=3)).run(
+        request(), progress=lambda stage, message: events.append((stage, message))
+    )
+    assert [mode for mode, _, _ in seen] == [False, True, True]
+    assert result["tool_protocol"] == "json"
+    assert result["report"]["suggestions"][0]["source_ids"] == ["s2_1"]
+    assert result["evidence"]["s2_1"]["data"]["close"] == 100
+    assert [tool["function"]["name"] for tool in seen[-1][2]] == ["submit_report"]
+    assert "private prose" not in json.dumps(seen[1][1])
+    assert "private" not in json.dumps(events)
+    assert any("switching to schema-constrained" in message for _, message in events)
+    usage = result["context_usage"]
+    assert usage["estimated_input_tokens"] == estimate_tokens(
+        agent.tool_action_messages(seen[-1][1], seen[-1][2]), []
+    )
+    assert usage["estimated_input_tokens"] <= usage["input_budget_tokens"]
+
+
+@pytest.mark.parametrize("repair_succeeds", [False, True])
+def test_invalid_json_protocol_gets_one_repair_not_eight_prose_retries(
+    monkeypatch, repair_succeeds
+):
+    modes = []
+    responses = iter([
+        call("yahoo_quote", {"symbol": "VTI"}),
+        call("submit_report", report(["s3_1"])),
+    ])
+
+    class FakeProvider:
+        def __init__(self, *args):
+            pass
+
+        def validate_model(self, model):
+            pass
+
+        def complete(self, model, messages, tools, *, structured_tools=False):
+            modes.append(structured_tools)
+            if not structured_tools:
+                return {"content": "No native tool calls"}
+            if len(modes) == 2 or not repair_succeeds:
+                raise agent.ToolProtocolError("Return a valid JSON tool_calls array.")
+            return next(responses)
+
+    monkeypatch.setattr(agent, "Provider", FakeProvider)
+    monkeypatch.setattr(agent.tools, "quote", lambda symbol: {"close": 100})
+    if repair_succeeds:
+        result = agent.Agent(Settings(_env_file=None)).run(request())
+        assert result["report"]["suggestions"][0]["source_ids"] == ["s3_1"]
+        assert modes == [False, True, True, True]
+    else:
+        with pytest.raises(ValueError, match="could not produce tool actions"):
+            agent.Agent(Settings(_env_file=None)).run(request())
+        assert modes == [False, True, True]
+
+
+@pytest.mark.parametrize("invalid_field", ["citation", "action"])
+def test_json_actions_still_validate_and_repair_reports(monkeypatch, invalid_field):
+    invalid_report = report(["s2_1"])
+    if invalid_field == "citation":
+        invalid_report["suggestions"][0]["source_ids"] = ["unknown"]
+    else:
+        invalid_report["suggestions"][0]["action"] = "buy"
+    responses = iter([
+        {"content": "No native tool calls"},
+        call("yahoo_quote", {"symbol": "VTI"}),
+        call("submit_report", invalid_report),
+        call("submit_report", report(["s2_1"])),
+    ])
+
+    class FakeProvider:
+        def __init__(self, *args):
+            pass
+
+        def validate_model(self, model):
+            pass
+
+        def complete(self, model, messages, tools, *, structured_tools=False):
+            return next(responses)
+
+    monkeypatch.setattr(agent, "Provider", FakeProvider)
+    monkeypatch.setattr(agent.tools, "quote", lambda symbol: {"close": 100})
+    result = agent.Agent(Settings(_env_file=None, max_agent_steps=4)).run(request())
+    assert result["report"]["suggestions"][0]["source_ids"] == ["s2_1"]
+    assert result["tool_errors"][0]["error_type"] == (
+        "ValueError" if invalid_field == "citation" else "ValidationError"
+    )
+
+
+def test_json_fallback_does_not_authorize_search_without_consent(monkeypatch):
+    responses = iter([
+        {"content": "No native tool calls"},
+        call("web_search", {"symbol": "VTI", "topic": "news"}),
+        call("yahoo_quote", {"symbol": "VTI"}),
+        call("submit_report", report(["s3_1"])),
+    ])
+
+    class FakeProvider:
+        def __init__(self, *args):
+            pass
+
+        def validate_model(self, model):
+            pass
+
+        def complete(self, model, messages, tools, *, structured_tools=False):
+            return next(responses)
+
+    monkeypatch.setattr(agent, "Provider", FakeProvider)
+    monkeypatch.setattr(agent.tools, "quote", lambda symbol: {"close": 100})
+    monkeypatch.setattr(agent.tools, "search", lambda *args: pytest.fail("Unauthorized search"))
+    result = agent.Agent(Settings(_env_file=None, max_agent_steps=4)).run(request())
+    assert result["tool_errors"][0]["tool"] == "web_search"
+    assert set(result["evidence"]) == {"s3_1"}
+
+
+def test_json_context_retry_preserves_protocol_and_still_repairs_invalid_envelope(monkeypatch):
+    modes = []
+    responses = iter([
+        call("yahoo_quote", {"symbol": "VTI"}),
+        call("submit_report", report(["s3_1"])),
+    ])
+
+    class FakeProvider:
+        def __init__(self, *args):
+            pass
+
+        def validate_model(self, model):
+            pass
+
+        def complete(self, model, messages, tools, *, structured_tools=False):
+            modes.append(structured_tools)
+            if not structured_tools:
+                return {"content": "No native tool calls"}
+            if len(modes) == 2:
+                httpx.Response(
+                    400, json={"error": "context length exceeded"},
+                    request=httpx.Request("POST", "http://localhost:11434/api/chat"),
+                ).raise_for_status()
+            if len(modes) == 3:
+                raise agent.ToolProtocolError("Return a valid JSON tool_calls array.")
+            return next(responses)
+
+    monkeypatch.setattr(agent, "Provider", FakeProvider)
+    monkeypatch.setattr(agent.tools, "quote", lambda symbol: {"close": 100})
+    old_report = report()
+    old_report["summary"] = "Historical report. " * 400
+    history = [{
+        "id": 1, "created_at": "2026-11-08", "request": {"question": "Compare VTI"},
+        "result": {"report": old_report, "evidence": {}},
+    }]
+    result = agent.Agent(Settings(_env_file=None)).run(request(), history=history)
+    assert modes == [False, True, True, True, True]
+    assert result["report"]["suggestions"][0]["source_ids"] == ["s3_1"]
+
+
+def test_final_step_only_advertises_report_and_rejects_more_research(monkeypatch):
+    seen = []
+
+    class FakeProvider:
+        def __init__(self, *args):
+            pass
+
+        def validate_model(self, model):
+            pass
+
+        def complete(self, model, messages, tools):
+            seen.append(tools)
+            return call("yahoo_quote", {"symbol": "VTI"})
+
+    monkeypatch.setattr(agent, "Provider", FakeProvider)
+    quotes = []
+    monkeypatch.setattr(
+        agent.tools, "quote", lambda symbol: quotes.append(symbol) or {"close": 100}
+    )
+    with pytest.raises(ValueError, match="Tool calls: 2; report attempts: 0"):
+        agent.Agent(Settings(_env_file=None, max_agent_steps=2)).run(request())
+    assert [tool["function"]["name"] for tool in seen[-1]] == ["submit_report"]
+    assert quotes == ["VTI"]
 
 
 def test_progress_tracks_real_stages_without_model_reasoning_or_private_inputs(monkeypatch):

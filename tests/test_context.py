@@ -203,6 +203,21 @@ def test_cannot_fit_pinned_input_fails_explicitly():
     assert current["content"] == "x" * 10000
 
 
+def test_transformed_protocol_overhead_is_part_of_the_required_input_budget():
+    context = ContextManager("Safety", [], 3000, 256)
+    context.messages.append({"role": "user", "content": "Question"})
+    assert context.fit([])["estimated_input_tokens"] < context.input_budget
+
+    def transform(messages):
+        messages[0]["content"] += "x" * 10000
+        return messages
+
+    with pytest.raises(ValueError, match="cannot fit"):
+        context.fit([], message_transform=transform)
+    assert context.messages[0]["content"] == "Safety"
+    assert context.messages[1]["content"] == "Question"
+
+
 def test_force_compaction_targets_smaller_input_even_below_normal_budget():
     context = ContextManager("Safety", [saved_turn(summary="s" * 5000)], 16384, 4096)
     context.messages.append({"role": "user", "content": "Question"})

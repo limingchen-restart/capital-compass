@@ -14,7 +14,10 @@ from capital_compass.history import History
 
 
 @pytest.mark.parametrize("preflight", [False, True])
-def test_stop_interrupts_pending_model_http_and_closes_transport(monkeypatch, preflight):
+@pytest.mark.parametrize("structured", [False, True])
+def test_stop_interrupts_pending_model_http_and_closes_transport(
+    monkeypatch, preflight, structured
+):
     entered, interrupted, closed = Event(), Event(), Event()
 
     class BlockingTransport(httpx.AsyncBaseTransport):
@@ -36,12 +39,15 @@ def test_stop_interrupts_pending_model_http_and_closes_transport(monkeypatch, pr
     )
     provider = providers.Provider(Settings(model_timeout_seconds=600), "ollama")
     control = RunControl()
+    options = {"control": control}
+    if structured and not preflight:
+        options["structured_tools"] = True
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(
             provider.validate_model if preflight else provider.complete,
             "test",
-            *([] if preflight else [[], []]),
-            control=control,
+            *([] if preflight else [[{"role": "system", "content": "Safety"}], []]),
+            **options,
         )
         try:
             assert entered.wait(5)
@@ -128,7 +134,7 @@ def test_stop_api_is_turn_scoped_persistent_and_releases_research_lock(monkeypat
         def __init__(self, settings):
             pass
 
-        def run(self, body, history, progress, control):
+        def run(self, body, history, progress, control, **kwargs):
             if body.question == "block":
                 progress("model", "Waiting for model.")
                 entered.set()

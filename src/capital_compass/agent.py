@@ -1,7 +1,6 @@
 import json
 import logging
 import time
-import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
 from functools import partial
@@ -16,7 +15,21 @@ from capital_compass.cancellation import RunControl
 from capital_compass.config import Settings
 from capital_compass.context import ContextManager
 from capital_compass.errors import upstream_message
-from capital_compass.providers import Provider, is_context_error, require_local_provider
+from capital_compass.execution import (
+    STALE_EVIDENCE_LIMITATION,
+    ExecutionConfig,
+    ExecutionError,
+    ExecutionState,
+)
+from capital_compass.execution_manager import ExecutionStateManager
+from capital_compass.providers import (
+    Provider,
+    ToolProtocolError,
+    is_context_error,
+    require_local_provider,
+    tool_action_messages,
+    validate_provider_url,
+)
 from capital_compass.schemas import (
     EmptyArgs,
     QuoteArgs,
@@ -93,6 +106,10 @@ class Agent:
         history: list[dict] | None = None,
         progress: Callable[[str, str], None] | None = None,
         control: RunControl | None = None,
+        *,
+        checkpoint: Callable[[ExecutionState], None] | None = None,
+        resume: ExecutionState | None = None,
+        execution_manager: ExecutionStateManager | None = None,
     ) -> dict:
         def notify(stage: str, message: str):
             if control is not None:
@@ -101,7 +118,34 @@ class Agent:
                 progress(stage, message)
 
         require_local_provider(request.provider)
-        provider = Provider(self.settings, request.provider)
+        settings = self.settings
+        if resume is not None:
+            if resume.request != request or not resume.resumable:
+                raise ValueError("Saved execution cannot resume with this request or budget.")
+            settings = settings.model_copy(update=resume.config.model_dump())
+        validate_provider_url(settings.ollama_base_url, "ollama")
+        state = resume.model_copy(deep=True) if resume is not None else ExecutionState(
+            request=request,
+            config=ExecutionConfig(
+                **{field: getattr(settings, field) for field in ExecutionConfig.model_fields}
+            ),
+        )
+        manager = execution_manager or ExecutionStateManager()
+        if resume is not None:
+            manager.recover_steps(state)
+            manager.transition(state, "running")
+            state.resume_count += 1
+            if state.result is not None:
+                limitations = state.result["report"]["limitations"]
+                if STALE_EVIDENCE_LIMITATION not in limitations:
+                    limitations.append(STALE_EVIDENCE_LIMITATION)
+                state.result["execution"]["resumed"] = True
+                state.result["execution"]["resume_count"] = state.resume_count
+                manager.transition(state, "completed")
+        manager.checkpoint(state, checkpoint)
+        if state.result is not None:
+            return state.result
+        provider = Provider(settings, request.provider)
         notify("preparing", "Checking the model connection and tool support.")
         if control is None:
             provider.validate_model(request.model)
@@ -126,42 +170,66 @@ class Agent:
                     SearchArgs,
                 )
             )
-        evidence = {}
-        tool_errors = []
-        last_report_issues = []
-        market_tool_attempted = False
+        evidence = state.evidence
+        tool_errors = state.tool_errors
+        last_report_issues = state.last_report_issues
+        market_tool_attempted = state.market_tool_attempted
         now = datetime.now(UTC)
         context = ContextManager(
             SYSTEM,
             history or [],
-            getattr(provider, "context_window_tokens", self.settings.context_window_tokens),
-            self.settings.max_output_tokens,
+            getattr(provider, "context_window_tokens", settings.context_window_tokens),
+            settings.max_output_tokens,
             compact=request.compact_context,
         )
+        if state.context is not None:
+            context.restore(state.context)
         messages = context.messages
-        messages.append(
-            {
-                "role": "user",
-                "content": json.dumps(
-                    {
-                        "question": request.question,
-                        "risk_tolerance": request.risk_tolerance,
-                        "horizon_years": request.horizon_years,
-                        "portfolio_included": request.include_portfolio,
-                        "current_date": now.date().isoformat(),
-                        "current_date_timezone": "UTC",
-                        "current_datetime_utc": now.isoformat(),
-                        "local_date": now.astimezone().date().isoformat(),
-                    }
-                ),
-            },
-        )
-        if request.include_portfolio:
+        if state.context is None:
+            messages.append(
+                {
+                    "role": "user",
+                    "content": json.dumps(
+                        {
+                            "question": request.question,
+                            "risk_tolerance": request.risk_tolerance,
+                            "horizon_years": request.horizon_years,
+                            "portfolio_included": request.include_portfolio,
+                            "current_date": now.date().isoformat(),
+                            "current_date_timezone": "UTC",
+                            "current_datetime_utc": now.isoformat(),
+                            "local_date": now.astimezone().date().isoformat(),
+                        }
+                    ),
+                },
+            )
+        if resume is not None:
+            messages[0]["content"] = SYSTEM + (
+                f"\n\nResumed execution at {now.isoformat()}. The original request runtime "
+                f"date is historical. {STALE_EVIDENCE_LIMITATION} "
+                "Continue pending actions and use saved evidence IDs; do not treat "
+                "saved portfolio snapshots as current holdings."
+            )
+        state.context = context.snapshot()
+        manager.checkpoint(state, checkpoint)
+        if request.include_portfolio and "portfolio" not in evidence:
+            record = manager.start_step(
+                state, kind="tool", name="broker_holdings", iteration=0,
+                logical_key="tool:portfolio",
+            )
+            manager.checkpoint(state, checkpoint)
             notify("tool", "Fetching the authorized broker holdings.")
             # Fetch once; do not trust the model to choose whether it consults authorized holdings.
-            broker = Broker(self.settings)
-            portfolio = broker.holdings() if control is None else control.call(broker.holdings)
-            notify("tool_complete", "Broker holdings received.")
+            broker = Broker(settings)
+            try:
+                portfolio = broker.holdings() if control is None else control.call(broker.holdings)
+            except (ValueError, httpx.HTTPError) as exc:
+                manager.finish_step(state, record, error=ExecutionError(
+                    error_type=type(exc).__name__, message="Authorized portfolio retrieval failed.",
+                    retryable=True,
+                ))
+                manager.checkpoint(state, checkpoint)
+                raise
             evidence["portfolio"] = {"tool": "broker_holdings", "data": portfolio}
             messages.append(
                 {
@@ -172,10 +240,49 @@ class Agent:
                     ),
                 }
             )
-        run_id = str(uuid.uuid4())
+            manager.finish_step(
+                state, record, result={"source_id": "portfolio", "data": portfolio}
+            )
+            state.context = context.snapshot()
+            manager.checkpoint(state, checkpoint)
+            notify("tool_complete", "Broker holdings received.")
+        run_id = state.run_id
         started = time.monotonic()
-        for step in range(self.settings.max_agent_steps):
-            usage = context.fit(available)
+        structured_tools = state.structured_tools
+        protocol_errors = state.protocol_errors
+        tool_call_count = state.tool_call_count
+        report_attempts = state.report_attempts
+
+        def persist(phase: str):
+            state.phase = phase
+            state.context = context.snapshot()
+            state.market_tool_attempted = market_tool_attempted
+            state.last_report_issues = last_report_issues
+            state.structured_tools = structured_tools
+            state.protocol_errors = protocol_errors
+            state.tool_call_count = tool_call_count
+            state.report_attempts = report_attempts
+            manager.checkpoint(state, checkpoint)
+
+        def model_step(step: int, step_tools: list[dict]) -> list[dict] | None:
+            nonlocal structured_tools, protocol_errors
+            if step == settings.max_agent_steps - 1 and market_tool_attempted:
+                manager.revise_plan(state, "final_report_iteration", report_only=True)
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": "This is the final model step. Submit the report now using "
+                        f"existing evidence IDs: {json.dumps(list(evidence))}. "
+                        "Do not request more research. If market tools failed, submit no "
+                        "suggestions and explain the failures.",
+                    }
+                )
+            fit_options = (
+                {"message_transform": partial(tool_action_messages, tools=step_tools)}
+                if structured_tools else {}
+            )
+            budget_tools = [] if structured_tools else step_tools
+            usage = context.fit(budget_tools, **fit_options)
             if usage["estimated_input_tokens_before"] != usage["estimated_input_tokens"]:
                 notify(
                     "context",
@@ -186,46 +293,166 @@ class Agent:
             notify(
                 "model",
                 f"Waiting for the model response (step {step + 1} of "
-                f"{self.settings.max_agent_steps}).",
+                f"{settings.max_agent_steps}).",
             )
+            completion_options = {}
+            if control is not None:
+                completion_options["control"] = control
+            if structured_tools:
+                completion_options["structured_tools"] = True
+            # A dispatched model call consumes its step even if its response is lost.
+            state.steps_used = step + 1
+
+            def dispatch():
+                record = manager.start_step(
+                    state, kind="model", name=request.model, iteration=step + 1,
+                    logical_key=f"model:{step + 1}",
+                    input={
+                        "tool_protocol": "json" if structured_tools else "native",
+                        "available_tools": [tool["function"]["name"] for tool in step_tools],
+                        "estimated_input_tokens": usage["estimated_input_tokens"],
+                    },
+                )
+                persist("model_pending")
+                try:
+                    response = provider.complete(
+                        request.model, context.wire_messages(), step_tools, **completion_options
+                    )
+                except (ValueError, httpx.HTTPError) as exc:
+                    manager.finish_step(state, record, error=ExecutionError(
+                        error_type=type(exc).__name__,
+                        message=upstream_message(exc, settings)
+                        if isinstance(exc, httpx.HTTPError)
+                        else "Model returned invalid tool actions or an incomplete response.",
+                        retryable=True,
+                    ))
+                    persist("model_pending")
+                    raise
+                calls = response.get("tool_calls") or []
+                manager.finish_step(
+                    state, record,
+                    result={"tool_calls": calls, "has_content": bool(response.get("content"))},
+                    error=ExecutionError(
+                        error_type="MissingToolCalls",
+                        message="Model response contained no executable tool calls.", retryable=True,
+                    ) if not calls else None,
+                )
+                return response
+
             try:
-                if control is None:
-                    message = provider.complete(request.model, context.wire_messages(), available)
-                else:
-                    message = provider.complete(
-                        request.model, context.wire_messages(), available, control=control
+                try:
+                    message = dispatch()
+                except httpx.HTTPStatusError as exc:
+                    if not is_context_error(exc):
+                        raise
+                    usage = context.fit(budget_tools, force=True, **fit_options)
+                    if usage["estimated_input_tokens"] >= usage["estimated_input_tokens_before"]:
+                        raise
+                    notify(
+                        "context", "Ollama rejected context size; retrying once with smaller context."
                     )
-            except httpx.HTTPStatusError as exc:
-                if not is_context_error(exc):
-                    raise
-                usage = context.fit(available, force=True)
-                if usage["estimated_input_tokens"] >= usage["estimated_input_tokens_before"]:
-                    raise
-                notify("context", "Ollama rejected context size; retrying once with smaller context.")
-                if control is None:
-                    message = provider.complete(request.model, context.wire_messages(), available)
-                else:
-                    message = provider.complete(
-                        request.model, context.wire_messages(), available, control=control
-                    )
-            notify("model_complete", "Model response received; checking the requested actions.")
+                    message = dispatch()
+            except ToolProtocolError as exc:
+                protocol_errors += 1
+                persist("ready")
+                logger.warning(
+                    "run=%s step=%d error_type=ToolProtocolError", run_id, step + 1
+                )
+                if protocol_errors >= 2 or step == settings.max_agent_steps - 1:
+                    persist("exhausted")
+                    raise ValueError(
+                        "Model could not produce tool actions using the JSON fallback. "
+                        "Research was not completed; native responses contained no tool calls "
+                        "and JSON action responses were invalid. Check the model template "
+                        "and Ollama version, or select another model."
+                    ) from exc
+                notify("retry", "Invalid JSON tool actions; requesting one protocol repair.")
+                messages.append({"role": "user", "content": str(exc)})
+                persist("ready")
+                return None
             calls = message.get("tool_calls") or []
+            logger.info(
+                "run=%s step=%d protocol=%s tool_calls=%d",
+                run_id, step + 1, "json" if structured_tools else "native", len(calls),
+            )
+            if not calls:
+                if structured_tools:
+                    persist("exhausted")
+                    raise ValueError(
+                        "Model returned no tool actions even with the JSON fallback. "
+                        "Research was not completed. Check the model template and Ollama version."
+                    )
+                structured_tools = True
+                manager.revise_plan(state, "native_tool_protocol_failed", protocol="json")
+                notify(
+                    "retry",
+                    "Model returned no native tool calls; switching to schema-constrained "
+                    "JSON tool actions instead of repeating the same prompt.",
+                )
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": "The previous response contained no tool calls and was not "
+                        "accepted as research. Use the JSON action protocol. Continue "
+                        "from existing evidence without repeating successful requests; "
+                        "if no market tool has been attempted, first request yahoo_quote "
+                        "or an authorized web_search. Finish with submit_report. "
+                        f"Existing evidence IDs: {json.dumps(list(evidence))}.",
+                    }
+                )
+                persist("ready")
+                notify("model_complete", "Model response contained no native tool calls.")
+                return None
             # Keep only standard message fields (some providers return extra metadata).
             assistant = {"role": "assistant", "content": message.get("content")}
             if calls:
                 assistant["tool_calls"] = calls
             messages.append(assistant)
-            if not calls:
-                notify("retry", "Asking the model to use research tools and submit a report.")
-                messages.append({"role": "user", "content": "Use tools, then call submit_report."})
-                continue
             if len(calls) > 8:
+                persist("exhausted")
                 raise ValueError("Model exceeded the per-step tool-call limit.")
-            for index, call in enumerate(calls):
+            state.pending_calls = calls
+            state.active_tools = [tool["function"]["name"] for tool in step_tools]
+            state.next_tool_index = 0
+            manager.schedule_tools(state, calls, step + 1)
+            persist("tools")
+            notify("model_complete", "Model response received; checking the requested actions.")
+            return calls
+
+        pending = state.phase == "tools"
+        persist("tools" if pending else "ready")
+        first_step = state.steps_used - 1 if pending else state.steps_used
+        for step in range(first_step, settings.max_agent_steps):
+            step_tools = available
+            if step == settings.max_agent_steps - 1 and market_tool_attempted:
+                step_tools = [
+                    tool for tool in available if tool["function"]["name"] == "submit_report"
+                ]
+            if pending:
+                calls = state.pending_calls
+                step_tools = [
+                    tool for tool in available if tool["function"]["name"] in state.active_tools
+                ]
+                pending = False
+            else:
+                calls = model_step(step, step_tools)
+                if calls is None:
+                    continue
+            for index in range(state.next_tool_index, len(calls)):
+                call = calls[index]
                 name = call["function"]["name"]
+                record = manager.start_step(
+                    state, kind="tool", name=name, iteration=step + 1,
+                    logical_key=f"tool:{step + 1}:{index}",
+                    input={"call_id": call["id"], "arguments": call["function"]["arguments"]},
+                )
+                persist("tools")
                 try:
                     args = json.loads(call["function"]["arguments"])
+                    if name not in {tool["function"]["name"] for tool in step_tools}:
+                        raise ValueError("Tool is unavailable or not authorized in this step.")
                     if name == "submit_report":
+                        report_attempts += 1
                         notify("report", "Validating the report and its evidence citations.")
                         report = Report.model_validate(args)
                         if not market_tool_attempted:
@@ -243,23 +470,40 @@ class Agent:
                                 "Some evidence was shortened or omitted from the model context; "
                                 "the model did not review all saved evidence or holdings."
                             )
+                        if state.resume_count:
+                            report.limitations.append(STALE_EVIDENCE_LIMITATION)
                         logger.info(
                             "run=%s steps=%d duration=%.2f",
                             run_id,
                             step + 1,
                             time.monotonic() - started,
                         )
-                        return {
+                        completed = {
                             "run_id": run_id,
                             "created_at": datetime.now(UTC).isoformat(),
                             "report": report.model_dump(),
                             "evidence": evidence,
                             "tool_errors": tool_errors,
                             "context_usage": context.last_usage,
+                            "tool_protocol": "json" if structured_tools else "native",
+                            "execution": {
+                                "resumed": bool(state.resume_count),
+                                "resume_count": state.resume_count,
+                                "steps_used": state.steps_used,
+                                "max_steps": settings.max_agent_steps,
+                            },
                             "disclaimer": "Research only, not personalized financial advice. "
                             "No trades are executed. Verify facts and suitability "
                             "with a qualified adviser before acting.",
                         }
+                        state.result = completed
+                        tool_call_count += 1
+                        state.pending_calls = []
+                        state.next_tool_index = 0
+                        manager.finish_step(state, record, result={"report": report.model_dump()})
+                        manager.transition(state, "completed")
+                        persist("completed")
+                        return completed
                     if name == "yahoo_quote":
                         quote_args = QuoteArgs.model_validate(args)
                         notify("tool", "Fetching the latest available Yahoo Finance close.")
@@ -275,9 +519,9 @@ class Agent:
                         market_tool_attempted = True
                         query = f"{search_args.symbol} {search_args.topic}"
                         data = (
-                            tools.search(self.settings, query)
+                            tools.search(settings, query)
                             if control is None
-                            else control.call(partial(tools.search, self.settings, query))
+                            else control.call(partial(tools.search, settings, query))
                         )
                     else:
                         EmptyArgs.model_validate(args)
@@ -316,7 +560,7 @@ class Agent:
                             "run=%s tool=%s error_type=%s", run_id, safe_name, type(exc).__name__
                         )
                         result = {
-                            "error": upstream_message(exc, self.settings)
+                            "error": upstream_message(exc, settings)
                             if isinstance(exc, httpx.HTTPError)
                             else str(exc)
                             if name == "submit_report"
@@ -332,6 +576,19 @@ class Agent:
                 messages.append(
                     {"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result)}
                 )
+                state.next_tool_index = index + 1
+                tool_call_count += 1
+                manager.finish_step(
+                    state, record, result=result,
+                    error=ExecutionError(
+                        error_type=result["error_type"], message=result["error"], retryable=True,
+                    ) if "error" in result else None,
+                )
+                persist("tools")
+            state.pending_calls = []
+            state.next_tool_index = 0
+            persist("ready")
+        persist("exhausted")
         if last_report_issues:
             fields = ", ".join(
                 f"{issue['field']} ({issue['type']})" for issue in last_report_issues
@@ -340,4 +597,9 @@ class Agent:
                 "Research step limit reached: model could not produce a valid report. "
                 f"Invalid fields: {fields}. Retry with a stronger tool-calling model."
             )
-        raise ValueError("Research step limit reached without a valid report. Try another model.")
+        raise ValueError(
+            "Research step limit reached without a valid report. "
+            f"Tool calls: {tool_call_count}; report attempts: {report_attempts}; "
+            f"successful evidence sources: {len(evidence)}. "
+            "The model did not finish an evidence-backed report within the configured steps."
+        )

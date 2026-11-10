@@ -22,6 +22,43 @@ def test_ui_and_session():
         assert response.headers["cache-control"] == "no-store"
 
 
+def test_send_button_is_icon_only_and_accessibly_labeled(tmp_path):
+    class SendMarkup(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.button = None
+            self.icon = None
+            self.in_button = False
+            self.text = ""
+
+        def handle_starttag(self, tag, attrs):
+            attributes = dict(attrs)
+            if tag == "button" and attributes.get("id") == "submit":
+                self.button = attributes
+                self.in_button = True
+            if tag == "svg" and self.in_button:
+                self.icon = attributes
+
+        def handle_endtag(self, tag):
+            if tag == "button":
+                self.in_button = False
+
+        def handle_data(self, data):
+            if self.in_button:
+                self.text += data.strip()
+
+    settings = Settings(_env_file=None, history_db_path=tmp_path / "history.sqlite3")
+    with TestClient(create_app(settings), base_url="http://localhost") as c:
+        markup = SendMarkup()
+        markup.feed(c.get("/").text)
+        assert markup.button["type"] == "submit"
+        assert markup.button["aria-label"] == "Send message"
+        assert markup.button["title"] == "Send message"
+        assert markup.button["aria-busy"] == "false"
+        assert markup.icon["aria-hidden"] == "true"
+        assert not markup.text
+
+
 def test_activity_log_starts_collapsed_with_live_summary():
     class ActivityMarkup(HTMLParser):
         def __init__(self):

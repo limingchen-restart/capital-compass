@@ -18,7 +18,9 @@ from capital_compass.brokers import Broker
 from capital_compass.cancellation import RunControl, RunStopped
 from capital_compass.config import Settings
 from capital_compass.errors import upstream_message
-from capital_compass.history import ConversationNotFound, History
+from capital_compass.execution import ExecutionState
+from capital_compass.execution_manager import ExecutionNotFound
+from capital_compass.history import ConversationNotFound, ExecutionConflict, History
 from capital_compass.providers import Provider, require_local_provider
 from capital_compass.schemas import (
     AppSettingsUpdate,
@@ -69,6 +71,7 @@ def create_app(
                 activity["status"] = stage
 
     history = History(settings.history_db_path)
+    executions = history.executions
     configuration = SettingsStore(settings, history, load_saved=load_saved)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
 
@@ -117,9 +120,14 @@ def create_app(
             status_code=502,
         )
 
+    @app.exception_handler(ExecutionNotFound)
     @app.exception_handler(ConversationNotFound)
     async def not_found(request: Request, exc: ConversationNotFound):
         return JSONResponse({"detail": str(exc)}, status_code=404)
+
+    @app.exception_handler(ExecutionConflict)
+    async def execution_conflict(request: Request, exc: ExecutionConflict):
+        return JSONResponse({"detail": str(exc)}, status_code=409)
 
     @app.exception_handler(sqlite3.Error)
     async def history_error(request: Request, exc: sqlite3.Error):
@@ -271,9 +279,122 @@ def create_app(
             ):
                 raise HTTPException(409, "This turn is not running. Refresh its activity.")
             if activity["status"] == "running":
+                executions.stop(body.turn_id)
                 activity["control"].stop()
                 publish_activity("stopping", "Stop requested; cancelling the active research.")
             return {"status": activity["status"], "turn_id": body.turn_id}
+
+    @app.get(
+        "/api/conversations/{conversation_id}/turns/{turn_id}/execution",
+        dependencies=[Depends(authorize)],
+    )
+    def execution_status(conversation_id: str, turn_id: int):
+        return executions.execution(conversation_id, turn_id)
+
+    @app.get(
+        "/api/conversations/{conversation_id}/turns/{turn_id}/execution/records",
+        dependencies=[Depends(authorize)],
+    )
+    def execution_records(conversation_id: str, turn_id: int):
+        return executions.execution(conversation_id, turn_id, records=True)
+
+    @app.post(
+        "/api/conversations/{conversation_id}/turns/{turn_id}/resume",
+        dependencies=[Depends(authorize)],
+    )
+    def resume_execution(conversation_id: str, turn_id: int):
+        if not research_lock.acquire(blocking=False):
+            raise HTTPException(409, "Research already running. Wait for it to finish.")
+        try:
+            conversation = history.get(conversation_id)
+            require_local_provider(conversation["provider"])
+            state = executions.resume(conversation_id, turn_id)
+            prior = [
+                turn for turn in conversation["turns"]
+                if turn["status"] == "completed" and turn["id"] < turn_id
+            ]
+            return execute_turn(
+                configuration.snapshot(), state.request, prior, conversation_id, turn_id, state
+            )
+        finally:
+            finish_activity(conversation_id)
+            research_lock.release()
+
+    def finish_activity(conversation_id: str):
+        with activity_lock:
+            unfinished = activity["conversation_id"] == conversation_id and activity[
+                "status"
+            ] in ("running", "stopping")
+            if unfinished:
+                publish_activity("failed", "Research failed. See the reply error for details.")
+
+    def execute_turn(
+        snapshot: Settings, request: ResearchRequest, prior: list[dict],
+        conversation_id: str, turn_id: int, resume: ExecutionState | None = None,
+    ):
+        control = RunControl()
+        with activity_lock:
+            activity.update(
+                conversation_id=conversation_id,
+                turn_id=turn_id,
+                status="running",
+                sequence=0,
+                events=[],
+                control=control,
+            )
+        result = None
+        failure_recorded = False
+
+        def checkpoint(state: ExecutionState):
+            with activity_lock:
+                control.check()
+                executions.save(turn_id, state)
+
+        try:
+            publish_activity(
+                "resuming" if resume is not None else "preparing",
+                "Resuming saved execution; original evidence timestamps and step budget apply."
+                if resume is not None else "Preparing the research context.",
+            )
+            result = Agent(snapshot).run(
+                request, history=prior, progress=publish_activity, control=control,
+                checkpoint=checkpoint, resume=resume,
+                execution_manager=executions,
+            )
+            with activity_lock:
+                control.check()
+                executions.finish(turn_id, result=result)
+                publish_activity("completed", "Research report saved.")
+        except RunStopped:
+            failure_recorded = True
+            executions.finish(turn_id, error="Stopped by user.", stopped=True)
+            publish_activity("stopped", "Research stopped by user.")
+            return {
+                "conversation_id": conversation_id, "turn_id": turn_id,
+                "status": "stopped", "result": None,
+            }
+        except (ValueError, httpx.HTTPError) as exc:
+            if control.cancelled.is_set():
+                failure_recorded = True
+                executions.finish(turn_id, error="Stopped by user.", stopped=True)
+                publish_activity("stopped", "Research stopped by user.")
+                return {
+                    "conversation_id": conversation_id, "turn_id": turn_id,
+                    "status": "stopped", "result": None,
+                }
+            detail = (
+                upstream_message(exc, snapshot) if isinstance(exc, httpx.HTTPError) else str(exc)
+            )
+            failure_recorded = True
+            executions.finish(turn_id, error=detail)
+            raise
+        finally:
+            if result is None and not failure_recorded:
+                logger.error("Unexpected chat reply failure turn_id=%s", turn_id)
+                executions.finish(
+                    turn_id, error="Reply failed unexpectedly. Please retry; check server logs."
+                )
+        return {"conversation_id": conversation_id, "turn_id": turn_id, "result": result}
 
     @app.post("/api/chat", dependencies=[Depends(authorize)])
     def chat(body: ChatRequest):
@@ -296,60 +417,9 @@ def create_app(
             request = ResearchRequest.model_validate(body.model_dump(exclude={"conversation_id"}))
             prior = [turn for turn in conversation["turns"] if turn["status"] == "completed"]
             turn_id = history.append(body.conversation_id, request)
-            control = RunControl()
-            with activity_lock:
-                activity.update(
-                    conversation_id=body.conversation_id,
-                    turn_id=turn_id,
-                    status="running",
-                    sequence=0,
-                    events=[],
-                    control=control,
-                )
-            publish_activity("preparing", "Preparing the research context.")
-            result = None
-            failure_recorded = False
-            try:
-                result = Agent(snapshot).run(
-                    request, history=prior, progress=publish_activity, control=control
-                )
-                with activity_lock:
-                    control.check()
-                    history.finish(turn_id, result=result)
-                    publish_activity("completed", "Research report saved.")
-            except RunStopped:
-                failure_recorded = True
-                history.finish(turn_id, error="Stopped by user.", stopped=True)
-                publish_activity("stopped", "Research stopped by user.")
-                return {
-                    "conversation_id": body.conversation_id,
-                    "turn_id": turn_id,
-                    "status": "stopped",
-                    "result": None,
-                }
-            except (ValueError, httpx.HTTPError) as exc:
-                detail = (
-                    upstream_message(exc, snapshot)
-                    if isinstance(exc, httpx.HTTPError)
-                    else str(exc)
-                )
-                failure_recorded = True
-                history.finish(turn_id, error=detail)
-                raise
-            finally:
-                if result is None and not failure_recorded:
-                    logger.error("Unexpected chat reply failure turn_id=%s", turn_id)
-                    history.finish(
-                        turn_id, error="Reply failed unexpectedly. Please retry; check server logs."
-                    )
-            return {"conversation_id": body.conversation_id, "turn_id": turn_id, "result": result}
+            return execute_turn(snapshot, request, prior, body.conversation_id, turn_id)
         finally:
-            with activity_lock:
-                unfinished = activity["conversation_id"] == body.conversation_id and activity[
-                    "status"
-                ] in ("running", "stopping")
-            if unfinished:
-                publish_activity("failed", "Research failed. See the reply error for details.")
+            finish_activity(body.conversation_id)
             research_lock.release()
 
     @app.post("/api/broker/link", dependencies=[Depends(authorize)])

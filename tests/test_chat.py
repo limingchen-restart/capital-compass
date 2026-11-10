@@ -61,7 +61,7 @@ def test_activity_is_live_authenticated_bounded_and_reports_failures(monkeypatch
         def __init__(self, settings):
             pass
 
-        def run(self, body, history, progress, control=None):
+        def run(self, body, history, progress, control=None, **kwargs):
             progress("model", "Waiting for the model response.")
             entered.set()
             assert release.wait(5), "Test did not release the simulated model."
@@ -131,7 +131,7 @@ def test_chat_passes_previous_turns_and_persists_failed_reply(monkeypatch, tmp_p
         def __init__(self, settings):
             pass
 
-        def run(self, body, history, progress=None, control=None):
+        def run(self, body, history, progress=None, control=None, **kwargs):
             contexts.append(history)
             if body.question == "Fail":
                 raise httpx.ReadTimeout(
@@ -175,7 +175,7 @@ def test_compact_request_and_context_usage_are_persisted_without_rewriting_histo
         def __init__(self, settings):
             assert settings.context_window_tokens == 16384
 
-        def run(self, body, history, progress=None, control=None):
+        def run(self, body, history, progress=None, control=None, **kwargs):
             assert body.compact_context
             answer = result()
             answer["context_usage"] = {
@@ -243,7 +243,7 @@ def test_unexpected_reply_failure_is_not_left_pending(monkeypatch, tmp_path):
         def __init__(self, settings):
             pass
 
-        def run(self, body, history, progress=None, control=None):
+        def run(self, body, history, progress=None, control=None, **kwargs):
             raise RuntimeError("private exception details")
 
     monkeypatch.setattr(web, "Agent", BrokenAgent)

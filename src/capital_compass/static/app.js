@@ -67,11 +67,17 @@ function updateWorkspace() {
   $("stop-agent").hidden = !busy || !activeRun;
   $("stop-agent").disabled = stopRequested;
   $("stop-agent").textContent = stopRequested ? "Stopping..." : "Stop";
+  document.querySelectorAll("[data-resume-turn]").forEach((button) => {
+    button.disabled = busy || conversation?.provider === "remote";
+  });
 }
 
 function setBusy(value) {
   busy = value;
-  $("submit").textContent = value ? "Researching..." : "Send message \u2191";
+  const label = value ? "Researching..." : "Send message";
+  $("submit").setAttribute("aria-label", label);
+  $("submit").setAttribute("aria-busy", String(value));
+  $("submit").title = label;
   updateWorkspace();
 }
 
@@ -322,6 +328,60 @@ function renderReport(result) {
   pre.textContent = JSON.stringify(result, null, 2);
   details.append(summary, pre);
   element.append(details);
+  return element;
+}
+
+function executionDetails(element, turn) {
+  if (!turn.execution) return;
+  const conversationId = conversation.id;
+  const details = document.createElement("details");
+  const summary = document.createElement("summary");
+  summary.textContent = `Execution state and plans (v${turn.execution.plan_version})`;
+  const content = document.createElement("div");
+  details.append(summary, content);
+  element.append(details);
+  details.ontoggle = async () => {
+    if (!details.open) return;
+    content.replaceChildren();
+    paragraph(content, "Loading saved execution records...");
+    try {
+      const state = await api(`/api/conversations/${encodeURIComponent(conversationId)}/turns/${turn.id}/execution/records`);
+      content.replaceChildren();
+      paragraph(content, `Status: ${state.status}. Checkpoint ${state.checkpoint_sequence}. `
+        + `${state.step_records} separate model/tool records; ${state.plan_versions} plan versions.`, "hint");
+      const plans = document.createElement("pre");
+      plans.textContent = JSON.stringify({ plans: state.plans }, null, 2);
+      content.append(plans);
+      const iterations = new Map();
+      for (const record of state.records) {
+        if (!iterations.has(record.iteration)) iterations.set(record.iteration, []);
+        iterations.get(record.iteration).push(record);
+      }
+      for (const [iteration, records] of iterations) {
+        const heading = document.createElement("h4");
+        heading.textContent = iteration === 0 ? "Preparation" : `Iteration ${iteration}`;
+        content.append(heading);
+        for (const record of records) {
+          const entry = document.createElement("details");
+          const title = document.createElement("summary");
+          title.textContent = `${record.kind}: ${record.name} | ${record.status} | `
+            + `attempt ${record.attempt} | plan v${record.plan_version}`;
+          const payload = document.createElement("pre");
+          payload.textContent = JSON.stringify(record, null, 2);
+          entry.append(title, payload);
+          content.append(entry);
+        }
+      }
+      if (state.errors.length) {
+        const errors = document.createElement("pre");
+        errors.textContent = JSON.stringify({ errors: state.errors }, null, 2);
+        content.append(errors);
+      }
+    } catch (error) {
+      content.replaceChildren();
+      paragraph(content, `Execution records unavailable: ${error.message}. Close and reopen to retry.`, "status error");
+    }
+  };
 }
 
 function renderConversation() {
@@ -330,14 +390,70 @@ function renderConversation() {
   $("empty-state").hidden = turns.length > 0;
   for (const turn of turns) {
     message("user", turn.request.question);
-    if (turn.result) renderReport(turn.result);
-    else paragraph(message("assistant"), turn.status === "pending"
-      ? "Reply is still pending. If the server restarted, reopen this chat."
-      : turn.error || "This reply failed. Please retry.",
-      turn.status === "stopped" ? "status" : "status error");
+    let element;
+    if (turn.result) element = renderReport(turn.result);
+    else {
+      element = message("assistant");
+      paragraph(element, turn.status === "pending"
+        ? "Reply is still pending. If the server restarted, reopen this chat."
+        : turn.error || "This reply failed. Please retry.",
+        turn.status === "stopped" ? "status" : "status error");
+      if (turn.execution) {
+        const state = turn.execution;
+        paragraph(element, `Execution: ${state.status} / ${state.phase}. `
+          + `${state.steps_used}/${state.max_steps} model steps used; `
+          + `${state.pending_tool_calls} pending tool actions; `
+          + `${state.evidence_sources} saved evidence sources.`, "hint");
+        if (state.can_resume) {
+          paragraph(element, "Resume reuses saved evidence with its original timestamps; "
+            + "it may be stale. The original model, permissions and step budget apply. "
+            + "An interrupted read-only tool may be retried.", "hint");
+          const button = document.createElement("button");
+          button.type = "button";
+          button.className = "secondary";
+          button.dataset.resumeTurn = String(turn.id);
+          button.textContent = "Resume execution";
+          button.onclick = () => resumeExecution(turn.id);
+          element.append(button);
+        }
+      }
+    }
+    executionDetails(element, turn);
   }
   $("chat-scroll").scrollTop = $("chat-scroll").scrollHeight;
   updateWorkspace();
+}
+
+async function resumeExecution(turnId) {
+  if (busy || !conversation || conversation.provider !== "ollama") return;
+  if (!confirm("Resume with saved evidence that may be stale? No step budget is added. "
+    + "An interrupted read-only tool may run again.")) return;
+  const id = conversation.id;
+  setBusy(true);
+  let monitor = null;
+  let completed = false;
+  let stopped = false;
+  status("status", "Resuming the saved execution...");
+  try {
+    monitor = startActivity(id, turnId - 1);
+    const response = await api(`/api/conversations/${encodeURIComponent(id)}/turns/${turnId}/resume`, {
+      method: "POST",
+    });
+    stopped = response.status === "stopped";
+    completed = !stopped;
+    status("status", stopped ? "Stopped by user." : "");
+  } catch (error) {
+    status("status", error.message, true);
+  } finally {
+    if (monitor) await monitor.finish(completed, stopped);
+    try {
+      conversation = await api(`/api/conversations/${encodeURIComponent(id)}`);
+      renderConversation();
+      await loadHistory();
+    } catch (error) { status("status", `History refresh failed: ${error.message}`, true); }
+    activeRun = null;
+    setBusy(false);
+  }
 }
 
 async function loadHistory() {

@@ -6,8 +6,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from threading import RLock
 
+from capital_compass.execution import ExecutionState
+from capital_compass.execution_manager import ExecutionConflict, ExecutionStateManager
 from capital_compass.schemas import ModelPreference, ResearchRequest
 
+__all__ = ["ConversationNotFound", "ExecutionConflict", "History"]
 
 class ConversationNotFound(ValueError):
     pass
@@ -18,6 +21,7 @@ class History:
         self.path = path
         self.lock = RLock()
         self.initialized = False
+        self.executions = ExecutionStateManager(self)
 
     @contextmanager
     def _db(self):
@@ -45,10 +49,7 @@ class History:
                             created_at TEXT NOT NULL)""")
                         db.execute("""CREATE TABLE IF NOT EXISTS preferences (
                             key TEXT PRIMARY KEY, value TEXT NOT NULL)""")
-                        db.execute(
-                            "UPDATE turns SET status='failed', error=? WHERE status='pending'",
-                            ("Server restarted before this reply completed. Please retry.",),
-                        )
+                        self.executions.initialize(db)
                     self.initialized = True
                 with db:
                     yield db
@@ -99,9 +100,22 @@ class History:
                         "created_at": turn["created_at"],
                         "request": json.loads(turn["request_json"]),
                         "result": json.loads(turn["result_json"]) if turn["result_json"] else None,
+                        "execution": self.executions.summary_db(db, turn["id"], turn["status"]),
                     }
                 )
             return result
+
+    def save_execution(self, turn_id: int, state: ExecutionState):
+        self.executions.save(turn_id, state)
+
+    def execution(self, conversation_id: str, turn_id: int) -> dict:
+        return self.executions.execution(conversation_id, turn_id)
+
+    def resume_execution(self, conversation_id: str, turn_id: int) -> ExecutionState:
+        return self.executions.resume(conversation_id, turn_id)
+
+    def stop_execution(self, turn_id: int):
+        self.executions.stop(turn_id)
 
     def append(self, conversation_id: str, request: ResearchRequest) -> int:
         now = datetime.now(UTC).isoformat()
@@ -123,16 +137,7 @@ class History:
         *,
         stopped: bool = False,
     ):
-        with self._db() as db:
-            db.execute(
-                "UPDATE turns SET result_json=?,status=?,error=? WHERE id=?",
-                (
-                    json.dumps(result) if result is not None else None,
-                    "completed" if result is not None else "stopped" if stopped else "failed",
-                    error,
-                    turn_id,
-                ),
-            )
+        self.executions.finish(turn_id, result=result, error=error, stopped=stopped)
 
     def delete(self, conversation_id: str):
         with self._db() as db:

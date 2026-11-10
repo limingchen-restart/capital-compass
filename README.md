@@ -345,8 +345,9 @@ The web UI supports repeated messages in a conversation, not just replacement
 reports. Use **New chat**, select a saved conversation to continue it, or use
 **Delete chat**. Each turn shows the user question, report, evidence and any
 failure. New messages use recent successful turns as model context; failed turns
-are visible but not replayed. An interrupted reply is marked failed after the
-server restarts. The most recently updated conversation reopens on page reload.
+are visible but not replayed. After a server restart, a pending reply with a
+checkpoint is marked **interrupted**; legacy replies without checkpoints are
+marked failed. The most recently updated conversation reopens on page reload.
 
 Messages and reports are stored in SQLite at
 `%LOCALAPPDATA%\FinanceAgent\history.sqlite3` on Windows. Override with
@@ -357,6 +358,69 @@ tokens and raw model reasoning traces are not included in stored records.
 Do not paste credentials into chat messages. Deletion removes the conversation and its
 turns locally with SQLite secure deletion; remote providers may retain data under
 their own policies. Run only one server process against a history database.
+
+### Resumable web executions
+
+Web chat turns now have versioned execution checkpoints in the same SQLite
+database. Checkpoints include the request, original non-secret execution limits
+and endpoint/environment, bounded working context and compaction metadata,
+native/JSON tool protocol, model step count, pending tool calls and cursor,
+successful evidence, tool/report errors, and a completed result awaiting delivery.
+They are saved before model dispatch, after accepted model responses, and after
+each tool result. Checkpoint write failures stop execution instead of silently
+continuing without durability. Separate provider reasoning fields and credentials
+are not checkpointed; model-facing assistant text and financial evidence can be.
+
+One **Execution State Manager** owns status transitions, checkpoint persistence
+and recovery, immutable harness plan versions, and individual execution records.
+The initial plan has research and report stages; switching to JSON tool actions
+or the final report-only iteration appends a new version rather than rewriting
+the old one. These are harness plans, not model-generated reasoning.
+Model requests and tool calls are separate records grouped by iteration
+(portfolio preparation uses iteration 0), with attempt numbers, plan references,
+timestamps, status, results and sanitized errors. Context-size retries create
+another model attempt within the same iteration. Recovery preserves finished
+records and records a new attempt when an unfinished tool must be retried.
+Older checkpoints receive an adoption plan without fabricated past records.
+Open **Execution state and plans** below a saved reply to inspect these records.
+
+Failed or interrupted turns with recoverable work show **Resume execution**.
+Resume continues the **same turn and run ID**, with its original model, endpoint,
+permissions, context/output limits, broker environment, and step budget. Current
+credentials and model capability checks still apply. The resume request does not
+accept replacement questions or permissions. CLI and `/api/research` executions
+do not currently persist resumable checkpoints.
+
+* **No extra steps:** a dispatched model step counts even if its response was lost
+  during interruption. Resume starts at the next unused step; it cannot extend an
+  exhausted budget. Already-checkpointed tool actions may finish without another
+  model step, including a pending final report.
+* **No automatic refresh:** successful checkpointed market/portfolio evidence and
+  original source IDs/timestamps are reused. The model receives a resumption-time
+  notice and every resumed report gets an explicit stale-evidence limitation.
+  Start a new message for fresh research.
+* **Read-only retry semantics:** completed checkpointed tools are skipped. A tool
+  interrupted before its result was committed may execute again; this is
+  at-least-once recovery, not an exactly-once transaction with external services.
+* **Stop is final:** user-stopped and completed turns cannot resume. Stop is
+  persisted before acknowledgement so a restart cannot turn it into resumable work.
+* **Explicit resume only:** there is no automatic restart, background scheduler,
+  or parallel run. Resume shares the normal research lock and activity/Stop UI.
+  Unsupported/corrupt checkpoint versions fail explicitly rather than restarting
+  silently. Delete chat also deletes its checkpoints.
+
+Authenticated API endpoints:
+
+* `GET /api/conversations/{conversation_id}/turns/{turn_id}/execution` returns a
+  structured status summary (phase, used/remaining steps, pending tools, evidence
+  count, protocol, resume count, and `can_resume`), not the raw checkpoint payload.
+* `GET /api/conversations/{conversation_id}/turns/{turn_id}/execution/records`
+  adds saved plan versions, model/tool attempt records, errors and the final
+  result. It excludes raw working context and separate provider reasoning, but
+  tool arguments/results can contain financial data.
+* `POST /api/conversations/{conversation_id}/turns/{turn_id}/resume` resumes a
+  recoverable turn with no request body and returns the ordinary chat result.
+  Ineligible or concurrently running executions return HTTP 409.
 
 Provider and model are fixed for each conversation. Start a new chat to switch,
 so local history cannot silently move to a remote provider. Remote consent covers
@@ -431,6 +495,21 @@ failed. Repeated `submit_report` validation errors mean the model returned the
 wrong report shape; field-level feedback is now supplied for correction. If a
 small local model still cannot repair its output, try a stronger tool-calling
 model. The harness does not suppress dependency warnings or weaken validation.
+
+If a model advertises tools but returns prose without native tool calls, the
+agent switches on the next step to Ollama schema-constrained JSON actions.
+This changes only the action transport: arguments, consent, market-tool attempts,
+report schema, and current evidence citations are still validated by the same
+dispatcher. Prose is not parsed as executable instructions or accepted as a
+research report. In JSON mode, tool schemas are supplied in the system prompt and
+tool results are explicitly marked untrusted observations; context estimation
+uses the converted messages rather than assuming native-tool message overhead.
+The Activity log announces the switch, and successful results record
+`tool_protocol` (`native` or `json`). Invalid JSON action envelopes get one repair
+attempt, then fail explicitly instead of repeating eight identical prompts.
+The final model step advertises only `submit_report` if market research has
+already been attempted. All recovery stays within the configured step limit;
+step-limit errors include tool-call, report-attempt, and evidence-source counts.
 
 A `POST /api/chat` HTTP 400 in the app's access log is not enough to diagnose the
 cause: the app also returns 400 for research validation errors or exhausted agent

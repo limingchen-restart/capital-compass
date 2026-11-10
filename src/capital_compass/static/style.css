@@ -43,7 +43,13 @@ textarea { resize: vertical; }
 .composer textarea { display: block; width: 100%; padding: 0; margin: 0; min-height: 62px; max-height: 200px; border: 0; outline: 0; color: inherit; line-height: 1.6; font-size: .95rem; background: transparent; }
 textarea::placeholder, input::placeholder { color: #92a0ad; }
 .composer-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 12px; }
-.composer-actions .primary span { margin-left: 12px; }
+.send-button { display: grid; place-items: center; flex-shrink: 0; width: 44px; height: 44px; padding: 0; border-radius: 50%; background: #172b3a; color: white; }
+.send-button:hover:not(:disabled) { background: #294254; }
+.send-button svg { width: 22px; height: 22px; }
+.send-button[aria-busy=true] svg { display: none; }
+.send-button[aria-busy=true]::after { content: ""; width: 18px; height: 18px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: send-spin .8s linear infinite; }
+@keyframes send-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .send-button[aria-busy=true]::after { animation: none; } }
 .tools { display: flex; flex-wrap: wrap; gap: 14px; }
 .tool-check, .check, .consent { display: flex; align-items: flex-start; gap: 7px; font-size: .79rem; line-height: 1.5; color: #576c7a; }
 input[type=checkbox] { accent-color: var(--accent); margin: 3px 0 0; }

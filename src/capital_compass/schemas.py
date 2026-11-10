@@ -1,7 +1,15 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    SecretStr,
+    ValidationError,
+    model_validator,
+)
 
 
 class StrictModel(BaseModel):
@@ -66,6 +74,15 @@ class SearchArgs(StrictModel):
 
 class EmptyArgs(StrictModel):
     pass
+
+
+class ToolAction(StrictModel):
+    name: str = Field(min_length=1, max_length=100)
+    arguments: dict[str, JsonValue]
+
+
+class ToolActions(StrictModel):
+    tool_calls: list[ToolAction] = Field(min_length=1, max_length=8)
 
 
 class ExchangeRequest(StrictModel):
