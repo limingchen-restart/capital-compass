@@ -34,6 +34,22 @@ def test_ollama_connection_failure():
     assert "Start Ollama" in upstream_message(error, Settings())
 
 
+@pytest.mark.parametrize(
+    "body, expected",
+    [
+        ("context length exceeded: private-question", "Try Compact context"),
+        ("failed to parse tool call: private-question", "tool-call parsing"),
+    ],
+)
+def test_ollama_400_diagnosis_is_actionable_without_echoing_body(body, expected):
+    request = httpx.Request("POST", "http://localhost:11434/api/chat")
+    response = httpx.Response(400, request=request, json={"error": body})
+    error = httpx.HTTPStatusError("private message", request=request, response=response)
+    detail = upstream_message(error, Settings(_env_file=None))
+    assert expected in detail
+    assert "private" not in detail
+
+
 def test_dns_error_detected_through_wrapped_context_without_host_leak():
     dns_error = socket.gaierror(socket.EAI_NONAME, "private-host-name")
     transport_error = RuntimeError("private transport error")

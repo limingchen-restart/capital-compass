@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 
 from capital_compass import agent, web
 from capital_compass.config import Settings
+from capital_compass.context import HISTORY_CHAR_BUDGET
 from capital_compass.history import ConversationNotFound, History
 from capital_compass.schemas import ResearchRequest
 
@@ -167,6 +168,40 @@ def test_chat_passes_previous_turns_and_persists_failed_reply(monkeypatch, tmp_p
         assert client.get(f"/api/conversations/{chat['id']}", headers=headers).status_code == 404
 
 
+def test_compact_request_and_context_usage_are_persisted_without_rewriting_history(
+    monkeypatch, tmp_path
+):
+    class FakeAgent:
+        def __init__(self, settings):
+            assert settings.context_window_tokens == 16384
+
+        def run(self, body, history, progress=None, control=None):
+            assert body.compact_context
+            answer = result()
+            answer["context_usage"] = {
+                "estimated_input_tokens": 2000, "input_budget_tokens": 11776,
+                "shortened_messages": 1, "compact_requested": True,
+            }
+            return answer
+
+    monkeypatch.setattr(web, "Agent", FakeAgent)
+    with TestClient(
+        web.create_app(Settings(_env_file=None, history_db_path=tmp_path / "history.sqlite3")),
+        base_url="http://localhost",
+    ) as client:
+        headers = {"X-Session-Token": client.get("/api/session").json()["token"]}
+        chat = client.post("/api/conversations", headers=headers, json=request()).json()
+        response = client.post(
+            "/api/chat", headers=headers,
+            json=request(conversation_id=chat["id"], compact_context=True),
+        )
+        assert response.status_code == 200
+        saved = client.get(f"/api/conversations/{chat['id']}", headers=headers).json()
+        turn = saved["turns"][0]
+        assert turn["request"]["compact_context"]
+        assert turn["result"]["context_usage"] == response.json()["result"]["context_usage"]
+
+
 def test_chat_cannot_move_history_to_another_provider_or_bypass_consent(monkeypatch, tmp_path):
     monkeypatch.setattr(web, "Agent", lambda *args: pytest.fail("Unauthorized model access"))
     with TestClient(
@@ -182,21 +217,24 @@ def test_chat_cannot_move_history_to_another_provider_or_bypass_consent(monkeypa
                 headers=headers,
                 json=request(conversation_id=local["id"], provider="remote", consent_remote=True),
             ).status_code
-            == 409
+            == 400
         )
-        remote = client.post(
-            "/api/conversations", headers=headers, json=request(provider="remote")
-        ).json()
         assert (
             client.post(
-                "/api/chat",
-                headers=headers,
-                json=request(conversation_id=remote["id"], provider="remote", consent_remote=False),
+                "/api/conversations", headers=headers, json=request(provider="remote")
             ).status_code
             == 400
         )
         assert (
-            client.get(f"/api/conversations/{remote['id']}", headers=headers).json()["turns"] == []
+            client.post(
+                "/api/chat",
+                headers=headers,
+                json=request(conversation_id=local["id"], model="different"),
+            ).status_code
+            == 409
+        )
+        assert (
+            client.get(f"/api/conversations/{local['id']}", headers=headers).json()["turns"] == []
         )
 
 
@@ -307,11 +345,11 @@ def test_history_context_budget_omissions_are_explicit(monkeypatch):
 
     monkeypatch.setattr(agent, "Provider", FakeProvider)
     prior = result()
-    prior["report"]["summary"] = "x" * (agent.HISTORY_CHAR_BUDGET + 1)
+    prior["report"]["summary"] = "x" * (HISTORY_CHAR_BUDGET + 1)
     with pytest.raises(ValueError, match="stop"):
         agent.Agent(Settings()).run(
             ResearchRequest(**request()),
             history=[{"id": 1, "created_at": "2026-11-08", "request": request(), "result": prior}],
         )
     assert any("outside this request's context budget" in message["content"] for message in seen)
-    assert sum(len(message["content"]) for message in seen) < agent.HISTORY_CHAR_BUDGET
+    assert sum(len(message["content"]) for message in seen) < HISTORY_CHAR_BUDGET

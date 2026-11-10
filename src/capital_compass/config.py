@@ -5,8 +5,10 @@ from typing import Literal
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from capital_compass.schemas import ContextOptions
 
-class Settings(BaseSettings):
+
+class Settings(BaseSettings, ContextOptions):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     ollama_base_url: str = "http://localhost:11434/v1"

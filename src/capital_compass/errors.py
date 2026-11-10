@@ -4,6 +4,7 @@ from urllib.parse import urlparse
 import httpx
 
 from capital_compass.config import Settings
+from capital_compass.providers import is_context_error
 
 
 def upstream_message(exc: httpx.HTTPError, settings: Settings) -> str:
@@ -50,6 +51,20 @@ def upstream_message(exc: httpx.HTTPError, settings: Settings) -> str:
         return f"Cannot connect to {service}. Check network, proxy and TLS configuration."
     if isinstance(exc, httpx.HTTPStatusError):
         status = exc.response.status_code
+        if local_model and is_context_error(exc):
+            return (
+                "Ollama rejected the model context size. Try Compact context, a shorter "
+                "question, or adjust Context window tokens / Maximum output tokens in "
+                "Settings > Research. The model's advertised maximum may exceed its "
+                "active context allocation."
+            )
+        if local_model and status == 400:
+            return (
+                "Ollama rejected the chat request (HTTP 400). Check Ollama's server logs "
+                "for the cause; tool-call parsing, the model template, or context limits "
+                "can cause this. Update Ollama and verify the installed model's tools "
+                "capability. Context shrinking does not fix template/tool parsing errors."
+            )
         if status in (401, 403):
             return (
                 f"{service} rejected authentication (HTTP {status}). Check credentials and access."

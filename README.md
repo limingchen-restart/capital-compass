@@ -8,6 +8,14 @@ stocks, ETFs, mutual funds and index benchmarks and produce **consider-buy,
 consider-sell, hold or research** suggestions. It cannot place orders. Suggestions
 are model-generated research, not validated personalized financial advice.
 
+**Temporary local-only mode:** remote models are disabled in the UI, API and
+CLI while authentication is being resolved. Only local, tool-capable Ollama
+models can run research or model discovery. Saved remote configuration and
+credentials remain intact; existing remote chats can be read or deleted, but
+cannot receive new research turns. Choose and save a local default in Settings,
+then start a new chat. A saved remote model is not silently reused as a local
+model. External market-data, search and broker tools remain available.
+
 ## License, financial risk, and privacy
 
 Project code is offered under [Apache-2.0](LICENSE). Dependencies, model
@@ -73,14 +81,30 @@ when upgrading.
 The main panel is for chat and research tasks. Use **Conversation history** at
 the top to reopen a chat, **New chat** for a fresh context, and **Settings** for:
 
-* **Models:** local/remote provider, endpoint, authentication, model discovery
+* **Models:** local Ollama endpoint, model discovery
   and default model. Discovery uses unsaved connection details.
+  **Load models** fills the **Available models** dropdown with all returned
+  IDs, without filtering by the current default, and reads each model's metadata
+  from Ollama `/api/show` (up to four concurrent requests, no inference).
+  Selecting a model shows its capabilities (such as `tools`, `thinking`, and
+  `completion`), advertised maximum context, architecture, parameter size,
+  quantization, and metadata timestamp where available. Non-tool/cloud models are
+  labeled rather than hidden; metadata failures are shown explicitly.
+  **Save settings** persists the selected model and metadata snapshot together in
+  the local preferences database. Reopening Settings restores the snapshot without
+  querying Ollama. Changing endpoint/model clears mismatched metadata; a manually
+  entered, undiscovered model is saved with unknown metadata, not another model's
+  capabilities. Snapshots are informational: research still verifies current
+  capabilities/context limits before running, and the advertised maximum does not
+  increase the configured active context allocation.
+  The discovery APIs retain the `models` string list and also return
+  `model_metadata` and `metadata_errors` dictionaries keyed by model ID.
 * **Brokers:** saved institution connections, login, viewing fresh holdings and
   Plaid setup (expand **Plaid connection setup**).
 * **Research:** risk/horizon defaults, Tavily search credentials and agent limits.
 
 Click **Save settings** to apply changes immediately; no server restart is
-needed. Settings and API secrets are stored through `keyring` in the OS
+needed. Connection options and API secrets are stored through `keyring` in the OS
 credential store, not browser storage or chat history. Saved keys are never
 returned to the browser: blank password inputs preserve them; explicit removal
 checkboxes clear them. Unavailable credential storage causes an explicit error.
@@ -94,6 +118,10 @@ server options and other infrastructure-only values remain environment/CLI
 configuration.
 
 ### Live research activity
+
+The activity log starts collapsed for each run. Its summary updates with the
+latest milestone; expand it to view the full timeline. Updates preserve your
+expanded/collapsed choice during that run.
 
 While a reply is running, the chat shows a live activity panel with elapsed
 time, the current model step, Yahoo/Tavily/broker tool activity, report
@@ -137,18 +165,19 @@ Uvicorn 0.36 or newer is required for the custom loop factory.
   calling (for example `ollama pull qwen3:8b`), select Ollama in Settings and load available
   models. The app verifies tool support and rejects Ollama cloud models in local
   mode. Older Ollama versions without model capability metadata need upgrading.
-* **Remote:** configure the endpoint and API key in Settings (or Azure CLI auth below), then load models or
-  enter an exact model ID. `REMOTE_MODELS` can supply a comma-separated list for
-  providers that do not implement `/models`. The endpoint must support OpenAI
-  `/chat/completions` function tools; not every vendor/model does.
-* Names such as **Sol/Luna** are not assumed to be public API IDs. If your provider
-  exposes them, use its documented endpoint, credentials and exact model IDs.
-  This app does not reuse Copilot/ChatGPT subscription credentials.
+* **Remote:** temporarily disabled. The adapter and configuration are retained,
+  but selecting a remote default, creating remote chats, discovering remote
+  models or running remote research returns an explicit error.
 
-Remote research requires explicit consent for the question and any selected
-portfolio. Remote endpoints require HTTPS except loopback development servers.
+The retained adapter requires HTTPS except loopback development servers and
+does not reuse Copilot/ChatGPT subscription credentials. These constraints do
+not enable remote use while it is disabled.
 
-### Azure Foundry / Azure OpenAI with `az login`
+### Azure Foundry / Azure OpenAI with `az login` (temporarily unavailable)
+
+The following configuration reference is retained for future restoration.
+Remote model discovery and research are currently blocked even with valid
+credentials and explicit consent. Remote controls are hidden in Settings.
 
 Install [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli-windows)
 if needed, open a new terminal, and run `az login` (or `az login --tenant TENANT_ID`
@@ -277,7 +306,7 @@ may be stale; review the price dates returned by the institution.
 ```powershell
 .\.venv\Scripts\capital-compass.exe models --provider ollama
 .\.venv\Scripts\capital-compass.exe research "Compare VTI and SPY" --model "qwen3:8b"
-.\.venv\Scripts\capital-compass.exe research "Review my diversification" --model "YOUR_MODEL_ID" --provider remote --include-portfolio --consent-remote --consent-search
+.\.venv\Scripts\capital-compass.exe research "Review my diversification" --model "qwen3:8b" --include-portfolio --consent-search
 ```
 
 Connect brokers through the web UI first. CLI output is JSON, including sources,
@@ -286,7 +315,11 @@ saved reports contain financial information.
 
 ## Harness infrastructure
 
-* Provider adapter and model discovery: local/remote share a tool-calling protocol.
+See the [architecture diagram and component map](ARCHITECTURE.md) for the
+agent loop, model/tools, storage, cancellation and trust boundaries.
+
+* Local Ollama tool-calling adapter and model discovery; remote adapter retained
+  but disabled at application entry points.
 * Pydantic request, tool-argument and report schemas; strict tool allowlist.
 * Validation-repair feedback names invalid schema fields and expected types,
   without echoing input values. Repeated invalid reports fail explicitly rather
@@ -332,11 +365,41 @@ reports and portfolio snapshots. Turning **Use portfolio** off
 prevents a fresh broker fetch, but does not erase past context; start a new chat
 to leave that information behind.
 
-The full history stays on disk and in the UI. Model context is bounded to the
-last four successful turns and 24,000 characters; omitted turns are explicitly
-noted to the model. Historical citations are separate from current evidence,
-and fresh market-tool research is still required on each turn. The CLI and
-existing `/api/research` remain single-request workflows without history.
+The full history stays on disk and in the UI. A dedicated context manager selects
+up to four successful turns within a 24,000-character history allowance, then
+checks the entire input before **every** model call, including tool schemas,
+portfolio data, and tool results. In **Settings > Research**, configure
+**Context window tokens** (default 16,384) and **Maximum output tokens** (default
+4,096, including reasoning). Environment equivalents are `CONTEXT_WINDOW_TOKENS`
+and `MAX_OUTPUT_TOKENS`; saved UI settings take precedence. Output plus 512 safety
+tokens are reserved before calculating the input budget. Input usage is estimated
+from UTF-8 bytes / 3 plus message overhead, not an exact model tokenizer count.
+
+Automatic shrinking shortens historical questions/reports, omits older history
+pairs, shortens large evidence and assistant text, then removes older completed
+tool exchanges if necessary. Tool calls and their responses are removed together;
+the latest exchange is retained. The system instructions, current question and
+research parameters are never truncated. If essential input still cannot fit,
+the request fails explicitly rather than silently discarding it.
+
+Check **Compact context** in the composer (or set `compact_context: true` in
+`/api/chat` or `/api/research`) to proactively shorten history and large evidence
+for that message. The CLI equivalent is `--compact-context`. Shrinking is
+deterministic, not an additional model-generated summary or external service call.
+Truncated text and omitted list items are marked for the model. Reports show
+context estimates and reduction counts in `context_usage`; activity shows
+reductions during a run. Saved history and the complete returned evidence are
+unchanged. If current evidence was reduced, the report includes an explicit
+limitation. Historical citations remain separate from current evidence, and fresh
+market-tool research is still required on each turn. The CLI and existing
+`/api/research` remain single-request workflows without history.
+
+Local generation uses Ollama's native `/api/chat` endpoint to set `num_ctx` and
+`num_predict` explicitly. The configured window is capped at the installed model's
+advertised maximum from `/api/show`. A model advertising 131,072 tokens does not
+mean Ollama was previously allocating that much context; larger allocations use
+more memory. Only explicit context-size HTTP 400/413 errors trigger one smaller
+context retry. Other 400s are not retried as context errors.
 
 The default provider and model ID are saved when you click **Save settings**, even before a
 message is sent, and reused for **New chat**. Existing conversations still keep
@@ -368,3 +431,12 @@ failed. Repeated `submit_report` validation errors mean the model returned the
 wrong report shape; field-level feedback is now supplied for correction. If a
 small local model still cannot repair its output, try a stronger tool-calling
 model. The harness does not suppress dependency warnings or weaken validation.
+
+A `POST /api/chat` HTTP 400 in the app's access log is not enough to diagnose the
+cause: the app also returns 400 for research validation errors or exhausted agent
+steps. Read the reply error in the UI or the response JSON `detail` field.
+For an Ollama HTTP 400, check its server logs for model-template/tool-call parsing
+errors as well as context limits. DeepSeek R1 installations that advertise `tools`
+are accepted; context compaction cannot repair an incompatible template or malformed
+tool output. If reasoning consumes the output limit before tool calls/report
+completion, increase Maximum output tokens while retaining enough input capacity.

@@ -35,9 +35,8 @@
       <div id="transcript" role="log" aria-label="Conversation messages" aria-live="polite"></div>
       <section id="activity-panel" class="activity-panel" aria-label="Research activity" hidden>
         <div class="activity-heading"><span class="activity-dot" aria-hidden="true"></span><strong id="activity-title">Working</strong><span id="activity-elapsed"></span><button id="stop-agent" class="secondary" type="button" hidden>Stop</button></div>
-        <p id="activity-current" class="status" role="status"></p>
         <p id="activity-wait" class="hint" hidden>The model has not returned a response yet. It may be loading or reasoning; this is not an estimated completion time.</p>
-        <details open><summary>Activity log</summary><ol id="activity-log"></ol></details>
+        <details id="activity-details"><summary>Activity log: <span id="activity-current" role="status"></span></summary><ol id="activity-log"></ol></details>
         <p id="activity-warning" class="status error" role="status"></p>
       </section>
     </div>
@@ -50,6 +49,7 @@
           <div class="tools">
             <label class="tool-check"><input id="include" type="checkbox"> Use portfolio</label>
             <label class="tool-check"><input id="search-consent" type="checkbox"> Web search</label>
+            <label class="tool-check" title="Shorten history and large evidence only for this message; saved data is unchanged"><input id="compact-context" type="checkbox"> Compact context</label>
           </div>
           <button id="submit" class="primary" type="submit">Send message <span aria-hidden="true">&#8593;</span></button>
         </div>
@@ -71,17 +71,20 @@
       <div class="settings-content">
         <section data-settings-panel="models">
           <h3>Model connection</h3><p class="hint">Choose a default for new chats. Existing chats keep their original model.</p>
-          <label>Provider<select id="provider"><option value="ollama">Ollama - local</option><option value="remote">Remote - OpenAI compatible</option></select></label>
+          <p class="hint">Remote models are temporarily disabled until authentication is resolved. Saved remote settings and chats are preserved.</p>
+          <label>Provider<select id="provider"><option value="ollama">Ollama - local</option></select></label>
           <div id="local-fields"><label>Ollama base URL<input id="ollama-url" type="url" required></label><p class="hint">Ollama must be running locally with a tool-capable model.</p></div>
           <div id="remote-fields" hidden>
-            <label>API base URL<input id="remote-url" type="url" required></label>
+            <label>API base URL<input id="remote-url" type="url"></label>
             <label>Authentication<select id="remote-auth"><option value="api_key">API key</option><option value="azure_cli">Azure CLI (az login)</option></select></label>
             <div id="remote-key-fields"><label>API key <span id="remote-key-state" class="field-state"></span><input id="remote-key" type="password" autocomplete="new-password" placeholder="Leave blank to keep the current key"></label><label class="check"><input id="clear-remote-key" type="checkbox"> Remove saved API key</label></div>
             <p id="azure-hint" class="hint" hidden>Run <code>az login</code> in your terminal. Use your Azure inference URL ending in <code>/openai/v1</code> and the deployment name. Tokens refresh automatically.</p>
             <label>Model list override <span class="optional">optional</span><input id="remote-models" placeholder="Comma-separated deployment or model IDs"></label>
           </div>
-          <div class="model-picker"><label>Default model<input id="model" list="models" placeholder="Choose or enter a model ID"><datalist id="models"></datalist></label><button id="load-models" type="button" class="secondary">Load models</button></div>
-          <p class="hint">Model discovery uses the connection details above without saving them.</p>
+          <div class="model-picker"><label>Available models<select id="models" disabled><option value="">Load models to see available choices</option></select></label><button id="load-models" type="button" class="secondary">Load models</button></div>
+          <label>Default model<input id="model" placeholder="Select above or enter a model ID"></label>
+          <p id="model-capabilities" class="hint" role="status">Capabilities not loaded for this model. Click Load models.</p>
+          <p class="hint">Load models reads capabilities and maximum context from Ollama without loading weights for generation. Save settings stores the selected model and its metadata snapshot. Maximum context is not the active allocation; research rechecks capabilities before running.</p>
         </section>
         <section data-settings-panel="brokers" hidden>
           <h3>Broker connections</h3><p class="hint">Sign in through Plaid's secure institution chooser. Broker passwords never enter this app.</p>
@@ -106,6 +109,8 @@
           <label class="check"><input id="clear-search-key" type="checkbox"> Remove saved search key</label>
           <p class="hint">Web search sends ticker/topic queries to Tavily, even with a local model. Enable it per message in the chat composer.</p>
           <details class="advanced"><summary>Agent limits</summary><div class="grid"><label>Model timeout (seconds)<input id="model-timeout" type="number" min="30" max="3600" required></label><label>Maximum steps<input id="max-steps" type="number" min="2" max="20" required></label></div></details>
+          <div class="grid"><label>Context window tokens<input id="context-window" type="number" min="4096" max="131072" required></label><label>Maximum output tokens<input id="max-output" type="number" min="256" max="32768" required></label></div>
+          <p class="hint">Context is checked before every model call, including tool schemas and results. Output (including reasoning) and 512 safety tokens are reserved. Ollama receives explicit context/output limits, capped at the model's advertised context maximum. Larger windows use more memory. Compact context shortens history and large evidence without deleting saved data; estimates are not exact tokenizer counts.</p>
           <p class="hint">Chats and reports are saved locally and may contain financial data. Local history is not encrypted by the app. Turning off Use portfolio does not erase prior context; start a new chat to leave it behind.</p>
         </section>
       </div>

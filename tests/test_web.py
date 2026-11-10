@@ -1,3 +1,5 @@
+from html.parser import HTMLParser
+
 import httpx
 from fastapi.testclient import TestClient
 
@@ -18,6 +20,55 @@ def test_ui_and_session():
         assert response.status_code == 200
         assert len(response.json()["token"]) > 20
         assert response.headers["cache-control"] == "no-store"
+
+
+def test_activity_log_starts_collapsed_with_live_summary():
+    class ActivityMarkup(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.details = None
+            self.in_summary = False
+            self.live_summary = False
+
+        def handle_starttag(self, tag, attrs):
+            attributes = dict(attrs)
+            if tag == "details" and attributes.get("id") == "activity-details":
+                self.details = attributes
+            if tag == "summary":
+                self.in_summary = True
+            if attributes.get("id") == "activity-current":
+                self.live_summary = self.in_summary and attributes.get("role") == "status"
+
+        def handle_endtag(self, tag):
+            if tag == "summary":
+                self.in_summary = False
+
+    with client() as c:
+        markup = ActivityMarkup()
+        markup.feed(c.get("/").text)
+        assert markup.details is not None
+        assert "open" not in markup.details
+        assert markup.live_summary
+
+
+def test_model_picker_separates_discovered_choices_from_manual_entry():
+    class ModelMarkup(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.fields = {}
+
+        def handle_starttag(self, tag, attrs):
+            attributes = dict(attrs)
+            if attributes.get("id") in ("models", "model"):
+                self.fields[attributes["id"]] = (tag, attributes)
+
+    with client() as c:
+        markup = ModelMarkup()
+        markup.feed(c.get("/").text)
+        assert markup.fields["models"][0] == "select"
+        assert "disabled" in markup.fields["models"][1]
+        assert markup.fields["model"][0] == "input"
+        assert "list" not in markup.fields["model"][1]
 
 
 def test_api_requires_token():
@@ -88,7 +139,7 @@ def test_remote_consent_error_and_validation():
             },
         )
         assert response.status_code == 400
-        assert "consent" in response.json()["detail"]
+        assert "temporarily disabled" in response.json()["detail"]
         assert (
             c.post(
                 "/api/research",

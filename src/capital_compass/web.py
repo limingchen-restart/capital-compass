@@ -1,6 +1,7 @@
 import logging
 import secrets
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Lock, RLock
@@ -18,11 +19,12 @@ from capital_compass.cancellation import RunControl, RunStopped
 from capital_compass.config import Settings
 from capital_compass.errors import upstream_message
 from capital_compass.history import ConversationNotFound, History
-from capital_compass.providers import Provider
+from capital_compass.providers import Provider, require_local_provider
 from capital_compass.schemas import (
     AppSettingsUpdate,
     ChatRequest,
     ExchangeRequest,
+    ModelMetadata,
     ModelPreference,
     ResearchRequest,
     StopRequest,
@@ -162,25 +164,60 @@ def create_app(
 
     @app.post("/api/settings/models", dependencies=[Depends(authorize)])
     def preview_models(body: AppSettingsUpdate):
-        return {"models": Provider(configuration.preview(body), body.provider).models()}
+        require_local_provider(body.provider)
+        return discover_models(configuration.preview(body), body.provider)
+
+    def discover_models(settings: Settings, kind: str) -> dict:
+        provider = Provider(settings, kind)
+        names = provider.models()
+
+        def describe(name: str) -> tuple[str, ModelMetadata | None, str | None]:
+            try:
+                return name, provider.describe_model(name), None
+            except (ValueError, httpx.HTTPError) as exc:
+                logger.warning(
+                    "Model capability discovery failed error_type=%s", type(exc).__name__
+                )
+                detail = (
+                    "Could not read model capabilities. " + upstream_message(exc, settings)
+                    if isinstance(exc, httpx.HTTPError)
+                    else "Could not read model capabilities. Check Ollama and reload models."
+                )
+                return name, None, detail
+
+        metadata = {}
+        errors = {}
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for name, info, error in pool.map(describe, names):
+                if info is not None:
+                    metadata[name] = info.model_dump(mode="json")
+                if error is not None:
+                    errors[name] = error
+        return {"models": names, "model_metadata": metadata, "metadata_errors": errors}
 
     @app.get("/api/models", dependencies=[Depends(authorize)])
     def models(provider: str = "ollama"):
-        if provider not in ("ollama", "remote"):
-            raise ValueError("Unknown provider.")
-        return {"models": Provider(configuration.snapshot(), provider).models()}
+        require_local_provider(provider)
+        return discover_models(configuration.snapshot(), provider)
 
     @app.get("/api/preferences/model", dependencies=[Depends(authorize)])
     def model_preference():
-        return history.model_preference().model_dump()
+        return history.model_preference().model_dump(mode="json")
 
     @app.put("/api/preferences/model", dependencies=[Depends(authorize)])
     def save_model_preference(body: ModelPreference):
+        require_local_provider(body.provider)
+        if body.metadata is not None and (
+            body.metadata.base_url.rstrip("/")
+            != configuration.snapshot().ollama_base_url.rstrip("/")
+        ):
+            raise ValueError("Model metadata belongs to a different endpoint. Reload models.")
         history.save_model_preference(body)
-        return body.model_dump()
+        return body.model_dump(mode="json")
 
     @app.post("/api/research", dependencies=[Depends(authorize)])
     def research(body: ResearchRequest):
+        require_local_provider(body.provider)
         if not research_lock.acquire(blocking=False):
             raise HTTPException(409, "Research already running. Wait for it to finish.")
         try:
@@ -194,6 +231,7 @@ def create_app(
 
     @app.post("/api/conversations", dependencies=[Depends(authorize)])
     def create_conversation(body: ResearchRequest):
+        require_local_provider(body.provider)
         return history.create(body)
 
     @app.get("/api/conversations/{conversation_id}", dependencies=[Depends(authorize)])
@@ -239,6 +277,7 @@ def create_app(
 
     @app.post("/api/chat", dependencies=[Depends(authorize)])
     def chat(body: ChatRequest):
+        require_local_provider(body.provider)
         if not research_lock.acquire(blocking=False):
             raise HTTPException(409, "Research already running. Wait for it to finish.")
         try:

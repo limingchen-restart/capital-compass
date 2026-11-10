@@ -1,11 +1,14 @@
 import json
+import sqlite3
+from datetime import UTC, datetime
 
+import pytest
 from fastapi.testclient import TestClient
 
 from capital_compass import brokers
 from capital_compass.config import Settings
 from capital_compass.history import History
-from capital_compass.schemas import ModelPreference
+from capital_compass.schemas import ModelMetadata, ModelPreference
 from capital_compass.web import create_app
 
 
@@ -32,6 +35,48 @@ def test_model_choice_survives_restart_without_chat(tmp_path):
             == 200
         )
     assert History(path).model_preference().model == "qwen3:4b"
+
+
+def test_legacy_model_preference_without_metadata_remains_readable(tmp_path):
+    path = tmp_path / "history.sqlite3"
+    store = History(path)
+    store.save_model_preference(ModelPreference(model="old-model"))
+    with sqlite3.connect(path) as db:
+        db.execute(
+            "UPDATE preferences SET value=? WHERE key='model'",
+            (json.dumps({"provider": "ollama", "model": "old-model"}),),
+        )
+    assert History(path).model_preference().metadata is None
+    assert History(path).model_preference().model == "old-model"
+
+
+def test_metadata_preference_api_is_persistent_and_bound_to_model_endpoint(tmp_path):
+    path = tmp_path / "history.sqlite3"
+    metadata = ModelMetadata(
+        model="deepseek-r1:14b",
+        base_url="http://localhost:11434/v1",
+        capabilities=["tools", "thinking"],
+        context_length=131072,
+        fetched_at=datetime.now(UTC),
+    )
+    selection = ModelPreference(model=metadata.model, metadata=metadata)
+    with TestClient(
+        create_app(Settings(_env_file=None, history_db_path=path)), base_url="http://localhost"
+    ) as client:
+        headers = {"X-Session-Token": client.get("/api/session").json()["token"]}
+        response = client.put(
+            "/api/preferences/model", headers=headers, json=selection.model_dump(mode="json")
+        )
+        assert response.status_code == 200
+        assert response.json() == selection.model_dump(mode="json")
+        mismatch = selection.model_dump(mode="json")
+        mismatch["metadata"]["base_url"] = "http://localhost:22444/v1"
+        assert client.put(
+            "/api/preferences/model", headers=headers, json=mismatch
+        ).status_code == 400
+    assert History(path).model_preference() == selection
+    with pytest.raises(ValueError, match="does not match"):
+        ModelPreference(model="different-model", metadata=metadata)
 
 
 def test_legacy_broker_tokens_keep_working_and_names_are_saved_securely(monkeypatch):

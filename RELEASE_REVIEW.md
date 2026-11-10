@@ -8,6 +8,11 @@ Public terms and installed dependency metadata were inspected. Your actual
 provider agreements, jurisdictions, data licenses and ownership documents were
 not available for review.
 
+Current availability update: remote model research and discovery are temporarily
+disabled in the UI, API and CLI pending authentication fixes. Their implementation,
+settings and history are retained. External research/broker tools remain enabled;
+local-only inference does not remove the provider/data-use obligations below.
+
 ## Conclusion
 
 The original warning is justified, with an important distinction: publishing

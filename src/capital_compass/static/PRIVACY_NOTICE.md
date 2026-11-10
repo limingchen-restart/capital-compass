@@ -7,6 +7,13 @@ privacy policy for an organization hosting or operating the software for other
 people. Such an operator must identify itself, provide a contact channel and
 document its own legal bases, purposes, retention, disclosures and rights process.
 
+Remote models are temporarily disabled while authentication is being resolved.
+The UI, API and CLI cannot initiate remote model discovery or research. Saved
+remote credentials and historical reports remain stored. Remote-model and
+Azure authentication descriptions below document the retained implementation
+and prior disclosures, not capabilities available in the current local-only mode.
+Market-data, search and broker requests may still leave your computer.
+
 ## Information handled by the application
 
 The app handles your questions, investment preferences, model/provider choices,

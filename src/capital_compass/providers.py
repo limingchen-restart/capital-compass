@@ -1,4 +1,7 @@
+import json
+import uuid
 from collections.abc import Callable
+from datetime import UTC, datetime
 from urllib.parse import urlparse
 
 import httpx
@@ -7,6 +10,33 @@ from azure.identity import AzureCliCredential, get_bearer_token_provider
 
 from capital_compass.cancellation import RunControl
 from capital_compass.config import Settings
+from capital_compass.schemas import ModelMetadata
+
+REMOTE_DISABLED_MESSAGE = (
+    "Remote models are temporarily disabled while authentication is being resolved. "
+    "Select a local Ollama model and start a new chat. Saved remote settings and history "
+    "are preserved."
+)
+
+
+def is_context_error(exc: httpx.HTTPStatusError) -> bool:
+    if exc.response.status_code not in (400, 413):
+        return False
+    detail = exc.response.text[:8192].lower()
+    return any(
+        phrase in detail
+        for phrase in (
+            "context length", "context window", "too many tokens",
+            "input length exceeds", "input is too long", "prompt too long",
+        )
+    )
+
+
+def require_local_provider(kind: str) -> None:
+    if kind == "remote":
+        raise ValueError(REMOTE_DISABLED_MESSAGE)
+    if kind != "ollama":
+        raise ValueError("Unknown provider. Only local Ollama models are currently supported.")
 
 
 def validate_provider_url(url: str, kind: str, remote_auth: str = "api_key") -> None:
@@ -61,6 +91,8 @@ class Provider:
         self.api_key = key
         self.configured_models = settings.remote_models if kind == "remote" else ""
         self.timeout_seconds = settings.model_timeout_seconds
+        self.context_window_tokens = settings.context_window_tokens
+        self.max_output_tokens = settings.max_output_tokens
 
     def _headers(self) -> dict[str, str]:
         if self.token_provider is None:
@@ -103,9 +135,11 @@ class Provider:
             response.raise_for_status()
             return response.json()
 
-    def validate_model(self, model: str, control: RunControl | None = None) -> None:
+    def describe_model(
+        self, model: str, control: RunControl | None = None
+    ) -> ModelMetadata:
         if self.kind != "ollama":
-            return
+            raise ValueError("Model capability discovery is only supported for local Ollama.")
         data = self._post(
             f"{self.base_url.removesuffix('/v1')}/api/show",
             {"model": model},
@@ -113,10 +147,50 @@ class Provider:
             control,
             authenticated=False,
         )
-        if data.get("remote_model") or data.get("remote_host") or "cloud" in model.lower():
+        info = data.get("model_info", {})
+        model_limit = info.get(f"{info.get('general.architecture')}.context_length")
+        limits = (
+            [model_limit]
+            if type(model_limit) is int and model_limit > 0
+            else [
+                value for key, value in info.items()
+                if key.endswith(".context_length") and type(value) is int and value > 0
+            ]
+        )
+        details = data.get("details", {})
+        return ModelMetadata(
+            model=model,
+            base_url=self.base_url,
+            capabilities=data.get("capabilities"),
+            context_length=min(limits) if limits else None,
+            architecture=info.get("general.architecture") or details.get("family"),
+            parameter_size=details.get("parameter_size"),
+            quantization_level=details.get("quantization_level"),
+            is_cloud=bool(
+                data.get("remote_model") or data.get("remote_host") or "cloud" in model.lower()
+            ),
+            fetched_at=datetime.now(UTC),
+        )
+
+    def validate_model(self, model: str, control: RunControl | None = None) -> None:
+        if self.kind != "ollama":
+            return
+        metadata = self.describe_model(model, control)
+        if metadata.is_cloud:
             raise ValueError("Ollama cloud models require the remote provider and remote consent.")
-        if "tools" not in data.get("capabilities", []):
-            raise ValueError("Select an Ollama model with tool-calling support.")
+        if "tools" not in (metadata.capabilities or []):
+            raise ValueError(
+                "Ollama /api/show did not advertise tool-calling support for the selected "
+                "model. Check its capabilities with ollama show and update Ollama or select "
+                "a tool-capable model. Context shrinking cannot add missing tool support."
+            )
+        if metadata.context_length is not None:
+            self.context_window_tokens = min(self.context_window_tokens, metadata.context_length)
+        if self.max_output_tokens + 512 >= self.context_window_tokens:
+            raise ValueError(
+                "The model's context limit is too small for the configured output budget. "
+                "Reduce Maximum output tokens in Settings > Research."
+            )
 
     def models(self) -> list[str]:
         if self.configured_models:
@@ -133,10 +207,81 @@ class Provider:
         tools: list[dict],
         control: RunControl | None = None,
     ) -> dict:
+        if self.kind == "ollama":
+            native_messages = []
+            names = {}
+            for message in messages:
+                native = dict(message)
+                if message.get("tool_calls"):
+                    native["tool_calls"] = []
+                    for call in message["tool_calls"]:
+                        function = call["function"]
+                        names[call["id"]] = function["name"]
+                        native["tool_calls"].append(
+                            {
+                                "function": {
+                                    "name": function["name"],
+                                    "arguments": json.loads(function["arguments"]),
+                                }
+                            }
+                        )
+                if native["role"] == "tool":
+                    native["tool_name"] = names[native.pop("tool_call_id")]
+                if native.get("content") is None:
+                    native["content"] = ""
+                native_messages.append(native)
+            data = self._post(
+                f"{self.base_url.removesuffix('/v1')}/api/chat",
+                {
+                    "model": model,
+                    "messages": native_messages,
+                    "tools": tools,
+                    "stream": False,
+                    "options": {
+                        "num_ctx": self.context_window_tokens,
+                        "num_predict": self.max_output_tokens,
+                    },
+                },
+                self.timeout_seconds,
+                control,
+                authenticated=False,
+            )
+            if data.get("done_reason") == "length":
+                raise ValueError(
+                    "Ollama reached Maximum output tokens before finishing its response. "
+                    "Reasoning uses this budget too. Increase Maximum output tokens in "
+                    "Settings > Research while leaving room for input, or try a model "
+                    "that needs less reasoning. Research was not completed."
+                )
+            message = data["message"]
+            return {
+                "role": "assistant",
+                "content": message.get("content"),
+                "tool_calls": [
+                    {
+                        "id": f"call_{uuid.uuid4().hex}",
+                        "type": "function",
+                        "function": {
+                            "name": call["function"]["name"],
+                            "arguments": json.dumps(call["function"]["arguments"]),
+                        },
+                    }
+                    for call in message.get("tool_calls") or []
+                ],
+            }
         data = self._post(
             f"{self.base_url}/chat/completions",
-            {"model": model, "messages": messages, "tools": tools},
+            {
+                "model": model, "messages": messages, "tools": tools,
+                "max_tokens": self.max_output_tokens,
+            },
             self.timeout_seconds,
             control,
         )
+        if data["choices"][0].get("finish_reason") == "length":
+            raise ValueError(
+                "The model reached Maximum output tokens before finishing its response. "
+                "Increase Maximum output tokens in Settings > Research while leaving "
+                "room for input. Research was not completed."
+            )
         return data["choices"][0]["message"]

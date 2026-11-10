@@ -72,6 +72,8 @@ input[type=checkbox] { accent-color: var(--accent); margin: 3px 0 0; }
 .activity-heading { display: flex; align-items: center; gap: 9px; font-size: .8rem; color: var(--accent); }
 #activity-elapsed { margin-left: auto; font-size: .75rem; color: var(--muted); font-variant-numeric: tabular-nums; }
 #stop-agent { padding: 5px 12px; color: #a63c3c; font-size: .75rem; }
+#activity-details { margin-top: 10px; }
+#activity-details summary { cursor: pointer; font-size: .8rem; color: var(--muted); overflow-wrap: anywhere; }
 .activity-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
 .activity-panel[data-running=true] .activity-dot { animation: activity-pulse 1.5s ease-in-out infinite; }
 #activity-log { padding-left: 20px; margin: 10px 0 0; max-height: 180px; overflow-y: auto; line-height: 1.8; }

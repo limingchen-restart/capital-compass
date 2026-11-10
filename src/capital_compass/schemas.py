@@ -1,10 +1,24 @@
+from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
 
 
 class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+
+class ContextOptions(BaseModel):
+    context_window_tokens: int = Field(default=16384, ge=4096, le=131072)
+    max_output_tokens: int = Field(default=4096, ge=256, le=32768)
+
+    @model_validator(mode="after")
+    def validate_context_budget(self):
+        if self.max_output_tokens + 512 >= self.context_window_tokens:
+            raise ValueError(
+                "Context window must exceed the output budget plus 512 safety tokens."
+            )
+        return self
 
 
 class ResearchRequest(StrictModel):
@@ -16,6 +30,7 @@ class ResearchRequest(StrictModel):
     include_portfolio: bool = False
     consent_remote: bool = False
     consent_search: bool = False
+    compact_context: bool = False
 
 
 class ChatRequest(ResearchRequest):
@@ -59,12 +74,33 @@ class ExchangeRequest(StrictModel):
     institution_id: str | None = Field(default=None, max_length=200)
 
 
+class ModelMetadata(StrictModel):
+    model: str = Field(min_length=1, max_length=200)
+    base_url: str = Field(min_length=1, max_length=2048)
+    capabilities: list[str] | None = None
+    context_length: int | None = Field(default=None, gt=0)
+    architecture: str | None = None
+    parameter_size: str | None = None
+    quantization_level: str | None = None
+    is_cloud: bool = False
+    fetched_at: datetime
+
+
 class ModelPreference(StrictModel):
     provider: Literal["ollama", "remote"] = "ollama"
     model: str = Field(default="", max_length=200)
+    metadata: ModelMetadata | None = None
+
+    @model_validator(mode="after")
+    def validate_model_metadata(self):
+        if self.metadata is not None and (
+            self.provider != "ollama" or self.metadata.model != self.model
+        ):
+            raise ValueError("Model metadata does not match the selection. Reload models.")
+        return self
 
 
-class ConnectionOptions(StrictModel):
+class ConnectionOptions(StrictModel, ContextOptions):
     ollama_base_url: str = Field(default="http://localhost:11434/v1", max_length=2048)
     remote_base_url: str = Field(default="https://api.openai.com/v1", max_length=2048)
     remote_auth: Literal["api_key", "azure_cli"] = "api_key"
@@ -78,15 +114,21 @@ class ConnectionOptions(StrictModel):
     default_horizon_years: int = Field(default=5, ge=1, le=50)
 
 
-class AppSettingsUpdate(ConnectionOptions):
-    provider: Literal["ollama", "remote"] = "ollama"
-    model: str = Field(default="", max_length=200)
+class AppSettingsUpdate(ConnectionOptions, ModelPreference):
     remote_api_key: SecretStr | None = Field(default=None, min_length=1, max_length=4096)
     plaid_secret: SecretStr | None = Field(default=None, min_length=1, max_length=4096)
     tavily_api_key: SecretStr | None = Field(default=None, min_length=1, max_length=4096)
     clear_remote_api_key: bool = False
     clear_plaid_secret: bool = False
     clear_tavily_api_key: bool = False
+
+    @model_validator(mode="after")
+    def validate_metadata_endpoint(self):
+        if self.metadata is not None and (
+            self.metadata.base_url.rstrip("/") != self.ollama_base_url.rstrip("/")
+        ):
+            raise ValueError("Model metadata belongs to a different endpoint. Reload models.")
+        return self
 
 
 def validation_feedback(error: ValidationError) -> list[dict]:

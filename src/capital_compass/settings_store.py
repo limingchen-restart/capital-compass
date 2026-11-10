@@ -9,7 +9,7 @@ from pydantic import SecretStr, ValidationError
 
 from capital_compass.config import Settings
 from capital_compass.history import History
-from capital_compass.providers import validate_provider_url
+from capital_compass.providers import require_local_provider, validate_provider_url
 from capital_compass.schemas import AppSettingsUpdate, ConnectionOptions, ModelPreference
 
 SECRET_FIELDS = ("remote_api_key", "plaid_secret", "tavily_api_key")
@@ -74,7 +74,7 @@ class SettingsStore:
             }
             return {
                 "options": options,
-                "model": self.history.model_preference().model_dump(),
+                "model": self.history.model_preference().model_dump(mode="json"),
                 "secrets": {
                     field: bool(getattr(self.current, field).get_secret_value())
                     for field in SECRET_FIELDS
@@ -101,6 +101,7 @@ class SettingsStore:
             return candidate
 
     def save(self, update: AppSettingsUpdate) -> dict:
+        require_local_provider(update.provider)
         with self.lock:
             candidate = self.preview(update)
             payload = {field: getattr(candidate, field) for field in ConnectionOptions.model_fields}
@@ -114,7 +115,9 @@ class SettingsStore:
                 raise ValueError("Could not save settings to OS credential storage.") from exc
             try:
                 self.history.save_model_preference(
-                    ModelPreference(provider=update.provider, model=update.model)
+                    ModelPreference(
+                        provider=update.provider, model=update.model, metadata=update.metadata
+                    )
                 )
             except sqlite3.Error:
                 try:

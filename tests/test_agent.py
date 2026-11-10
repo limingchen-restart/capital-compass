@@ -1,5 +1,6 @@
 import json
 
+import httpx
 import pytest
 
 from capital_compass import agent
@@ -58,10 +59,121 @@ def request(**kwargs):
     return ResearchRequest(model="test", question="Research VTI", **kwargs)
 
 
-def test_remote_requires_consent_before_any_provider_call(monkeypatch):
+def test_compacted_evidence_stays_complete_in_result_and_adds_limitation(monkeypatch):
+    captured = []
+    responses = iter([
+        call("web_search", {"symbol": "VTI", "topic": "news"}),
+        call("submit_report", report(["s1_1"])),
+    ])
+
+    class FakeProvider:
+        def __init__(self, *args):
+            pass
+
+        def validate_model(self, model):
+            pass
+
+        def complete(self, model, messages, tools):
+            captured.append(messages)
+            return next(responses)
+
+    monkeypatch.setattr(agent, "Provider", FakeProvider)
+    data = {"results": [{"url": "https://example.com", "content": "x" * 30000}]}
+    monkeypatch.setattr(agent.tools, "search", lambda *args: data)
+    result = agent.Agent(Settings(_env_file=None)).run(
+        request(consent_search=True, compact_context=True)
+    )
+    assert result["evidence"]["s1_1"]["data"] == data
+    response = next(item for item in captured[1] if item["role"] == "tool")
+    assert len(response["content"]) < 4000
+    assert json.loads(response["content"])["source_id"] == "s1_1"
+    assert any("Some evidence was shortened" in item for item in result["report"]["limitations"])
+    usage = result["context_usage"]
+    assert usage["shortened_messages"] == 1
+    assert usage["estimated_input_tokens"] <= usage["input_budget_tokens"]
+    assert usage["compact_requested"]
+
+
+@pytest.mark.parametrize("detail", ["context length exceeded", "invalid model template"])
+def test_context_size_retries_once_but_other_400s_are_not_retried(monkeypatch, detail):
+    seen = []
+    responses = iter([
+        call("yahoo_quote", {"symbol": "VTI"}),
+        call("submit_report", report(["s1_1"])),
+    ])
+
+    class FakeProvider:
+        def __init__(self, *args):
+            pass
+
+        def validate_model(self, model):
+            pass
+
+        def complete(self, model, messages, tools):
+            seen.append(messages)
+            if len(seen) == 1:
+                response = httpx.Response(
+                    400, json={"error": detail},
+                    request=httpx.Request("POST", "http://localhost:11434/api/chat"),
+                )
+                response.raise_for_status()
+            return next(responses)
+
+    monkeypatch.setattr(agent, "Provider", FakeProvider)
+    monkeypatch.setattr(agent.tools, "quote", lambda symbol: {"close": 100})
+    old_report = report()
+    old_report["summary"] = "Long historical report. " * 300
+    history = [{
+        "id": 1, "created_at": "2026-11-08", "request": {"question": "Compare VTI"},
+        "result": {"report": old_report, "evidence": {}},
+    }]
+    if "context" in detail:
+        result = agent.Agent(Settings(_env_file=None)).run(request(), history=history)
+        assert len(seen) == 3
+        assert len(json.dumps(seen[1])) < len(json.dumps(seen[0]))
+        assert result["report"]["suggestions"][0]["source_ids"] == ["s1_1"]
+    else:
+        with pytest.raises(httpx.HTTPStatusError):
+            agent.Agent(Settings(_env_file=None)).run(request(), history=history)
+        assert len(seen) == 1
+
+
+def test_context_retry_is_bounded_even_if_provider_keeps_rejecting(monkeypatch):
+    calls = []
+
+    class FakeProvider:
+        def __init__(self, *args):
+            pass
+
+        def validate_model(self, model):
+            pass
+
+        def complete(self, model, messages, tools):
+            calls.append(messages)
+            httpx.Response(
+                400, json={"error": "context length exceeded"},
+                request=httpx.Request("POST", "http://localhost:11434/api/chat"),
+            ).raise_for_status()
+
+    monkeypatch.setattr(agent, "Provider", FakeProvider)
+    old_report = report()
+    old_report["summary"] = "s" * 8000
+    history = [{
+        "id": 1, "created_at": "2026-11-08", "request": {"question": "Compare VTI"},
+        "result": {"report": old_report, "evidence": {}},
+    }]
+    with pytest.raises(httpx.HTTPStatusError):
+        agent.Agent(Settings(_env_file=None)).run(request(), history=history)
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("consent", [False, True])
+def test_remote_disabled_before_any_provider_call(monkeypatch, consent):
     monkeypatch.setattr(agent, "Provider", lambda *args: pytest.fail("Consent bypassed"))
-    with pytest.raises(ValueError, match="consent"):
-        agent.Agent(Settings()).run(request(provider="remote", include_portfolio=True))
+    with pytest.raises(ValueError, match="temporarily disabled"):
+        agent.Agent(Settings()).run(
+            request(provider="remote", include_portfolio=True, consent_remote=consent)
+        )
 
 
 def test_quote_and_validated_report(monkeypatch):

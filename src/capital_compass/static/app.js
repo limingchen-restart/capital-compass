@@ -7,11 +7,14 @@ let activeRun = null;
 let stopRequested = false;
 let plaidScript = null;
 let plaidHandler = null;
+let modelMetadata = new Map();
+let modelMetadataErrors = new Map();
 const optionFields = {
   ollama_base_url: "ollama-url", remote_base_url: "remote-url", remote_auth: "remote-auth",
   remote_models: "remote-models", plaid_env: "plaid-env", plaid_client_id: "plaid-client-id",
   plaid_redirect_uri: "plaid-redirect", model_timeout_seconds: "model-timeout",
   max_agent_steps: "max-steps", default_risk_tolerance: "risk", default_horizon_years: "horizon",
+  context_window_tokens: "context-window", max_output_tokens: "max-output",
 };
 const secretFields = {
   remote_api_key: ["remote-key", "clear-remote-key", "remote-key-state"],
@@ -40,7 +43,8 @@ async function api(path, options = {}) {
 }
 
 function activeSelection() {
-  return conversation || savedSettings?.model || { provider: "ollama", model: "" };
+  return conversation || (savedSettings?.model.provider === "ollama" ? savedSettings.model
+    : { provider: "ollama", model: "" });
 }
 
 function updateWorkspace() {
@@ -51,10 +55,14 @@ function updateWorkspace() {
   $("active-model").title = conversation
     ? "This chat keeps its original provider and model. Start a new chat to use saved defaults."
     : "Default model for your next conversation";
-  $("remote-consent-row").hidden = selection.provider !== "remote";
+  $("remote-consent-row").hidden = true;
   $("delete-chat").disabled = busy || !conversation;
-  for (const id of ["submit", "new-chat", "history-list"]) $(id).disabled = busy || !savedSettings;
-  $("question").disabled = busy || !savedSettings;
+  for (const id of ["new-chat", "history-list"]) $(id).disabled = busy || !savedSettings;
+  $("submit").disabled = busy || !savedSettings || selection.provider === "remote";
+  $("question").disabled = busy || !savedSettings || selection.provider === "remote";
+  $("question").placeholder = selection.provider === "remote"
+    ? "Remote chat is read-only. Choose a local model in Settings and start a new chat."
+    : "Ask a question or describe a research task...";
   $("save-settings").disabled = busy;
   $("stop-agent").hidden = !busy || !activeRun;
   $("stop-agent").disabled = stopRequested;
@@ -78,6 +86,7 @@ function startActivity(conversationId, previousTurnId, onComplete = null) {
   const started = Date.now();
   $("activity-panel").hidden = false;
   $("activity-panel").dataset.running = "true";
+  $("activity-details").open = false;
   $("activity-title").textContent = "Research in progress";
   $("activity-current").textContent = "Waiting for the server to start this turn...";
   $("activity-log").replaceChildren();
@@ -158,30 +167,74 @@ function startActivity(conversationId, previousTurnId, onComplete = null) {
 }
 
 function settingsVisibility() {
-  const remote = $("provider").value === "remote";
   const azure = $("remote-auth").value === "azure_cli";
-  $("local-fields").hidden = remote;
-  $("remote-fields").hidden = !remote;
+  $("local-fields").hidden = false;
+  $("remote-fields").hidden = true;
   $("remote-key-fields").hidden = azure;
   $("azure-hint").hidden = !azure;
 }
 
+function resetModelList() {
+  modelMetadata.clear();
+  modelMetadataErrors.clear();
+  $("models").replaceChildren(new Option("Load models to see available choices", ""));
+  $("models").disabled = true;
+  renderModelMetadata();
+}
+
+function selectedModelMetadata() {
+  const metadata = modelMetadata.get($("model").value.trim());
+  return metadata && $("provider").value === "ollama"
+    && metadata.base_url.replace(/\/+$/, "") === $("ollama-url").value.trim().replace(/\/+$/, "")
+    ? metadata : null;
+}
+
+function renderModelMetadata() {
+  const metadata = selectedModelMetadata();
+  if (!metadata) {
+    const error = modelMetadataErrors.get($("model").value.trim());
+    status("model-capabilities", error || "Capabilities not loaded for this model. Click Load models.", !!error);
+    return;
+  }
+  const capabilities = metadata.capabilities === null ? "not advertised"
+    : metadata.capabilities.join(", ") || "none advertised";
+  const fields = [
+    `Capabilities: ${capabilities}`,
+    `Maximum context: ${metadata.context_length === null ? "unknown" : metadata.context_length.toLocaleString() + " tokens"}`,
+    metadata.architecture, metadata.parameter_size, metadata.quantization_level,
+    `Read: ${new Date(metadata.fetched_at).toLocaleString()}`,
+  ].filter(Boolean);
+  const unavailable = metadata.is_cloud
+    ? "Cloud models cannot be used for local research."
+    : metadata.capabilities !== null && !metadata.capabilities.includes("tools")
+      ? "This model does not advertise tool support and cannot run research." : "";
+  if (unavailable) fields.push(unavailable);
+  status("model-capabilities", fields.join(" | "), !!unavailable);
+}
+
 function fillSettings() {
   for (const [field, id] of Object.entries(optionFields)) $(id).value = savedSettings.options[field];
-  $("provider").value = savedSettings.model.provider;
-  $("model").value = savedSettings.model.model;
+  $("provider").value = "ollama";
+  $("model").value = savedSettings.model.provider === "ollama" ? savedSettings.model.model : "";
   for (const [field, [input, clear, indicator]] of Object.entries(secretFields)) {
     $(input).value = "";
     $(clear).checked = false;
     $(indicator).textContent = savedSettings.secrets[field] ? "(configured)" : "(not configured)";
   }
-  $("models").replaceChildren();
+  resetModelList();
+  if (savedSettings.model.metadata) {
+    modelMetadata.set(savedSettings.model.model, savedSettings.model.metadata);
+    renderModelMetadata();
+  }
   $("environment").textContent = `Active broker environment: ${savedSettings.options.plaid_env}. Each environment has separate saved connections.`;
   settingsVisibility();
 }
 
 function draftSettings() {
-  const update = { provider: $("provider").value, model: $("model").value.trim() };
+  const update = {
+    provider: $("provider").value, model: $("model").value.trim(),
+    metadata: selectedModelMetadata(),
+  };
   for (const [field, id] of Object.entries(optionFields)) {
     update[field] = $(id).type === "number" ? Number($(id).value) : $(id).value.trim();
   }
@@ -256,6 +309,12 @@ function renderReport(result) {
   }
   paragraph(element, `Limitations: ${result.report.limitations.join("; ")}`, "limitations");
   if (result.disclaimer) paragraph(element, result.disclaimer, "disclaimer");
+  if (result.context_usage) {
+    const usage = result.context_usage;
+    paragraph(element, `Model context: approximately ${usage.estimated_input_tokens} input tokens / ${usage.input_budget_tokens} budget. `
+      + `${usage.omitted_history_turns} saved turns omitted; ${usage.shortened_messages} messages shortened; `
+      + `${usage.removed_tool_exchanges} tool exchanges removed. Full saved history and evidence are unchanged.`, "hint");
+  }
   const details = document.createElement("details");
   const summary = document.createElement("summary");
   summary.textContent = "Evidence and structured output";
@@ -296,6 +355,7 @@ async function openConversation(id) {
   $("activity-panel").hidden = true;
   $("remote-consent").checked = false;
   $("include").checked = false;
+  $("compact-context").checked = false;
   renderConversation();
   const pending = next.turns.find((turn) => turn.status === "pending");
   if (pending) {
@@ -413,16 +473,50 @@ $("settings-dialog").addEventListener("close", () => {
 document.querySelectorAll("[data-settings-tab]").forEach((button) => {
   button.onclick = () => selectSettingsTab(button.dataset.settingsTab);
 });
-$("provider").onchange = () => { $("model").value = ""; $("models").replaceChildren(); settingsVisibility(); };
+$("provider").onchange = () => { $("model").value = ""; resetModelList(); settingsVisibility(); };
+$("models").onchange = () => {
+  if ($("models").value) $("model").value = $("models").value;
+  renderModelMetadata();
+};
+$("model").oninput = () => {
+  $("models").value = $("model").value.trim();
+  renderModelMetadata();
+};
+$("ollama-url").oninput = resetModelList;
 $("remote-auth").onchange = settingsVisibility;
 $("load-models").onclick = async () => {
   $("load-models").disabled = true;
   status("settings-status", "Loading available models...");
+  const draft = draftSettings();
+  resetModelList();
   try {
-    const data = await api("/api/settings/models", { method: "POST", body: JSON.stringify(draftSettings()) });
-    $("models").replaceChildren(...data.models.map((model) => new Option(model, model)));
+    const data = await api("/api/settings/models", { method: "POST", body: JSON.stringify(draft) });
+    if (draft.provider !== $("provider").value
+        || draft.ollama_base_url !== $("ollama-url").value.trim()) {
+      status("settings-status", "Connection changed while loading. Load models again.", true);
+      return;
+    }
+    modelMetadata = new Map(Object.entries(data.model_metadata));
+    modelMetadataErrors = new Map(Object.entries(data.metadata_errors));
+    $("models").replaceChildren(
+      new Option(data.models.length ? "Select an available model" : "No models available", ""),
+      ...data.models.map((model) => {
+        const metadata = modelMetadata.get(model);
+        const label = metadata
+          ? metadata.is_cloud ? "cloud" : metadata.capabilities?.join(", ") || "capabilities not advertised"
+          : "metadata unavailable";
+        return new Option(`${model} [${label}]`, model);
+      }),
+    );
+    $("models").disabled = !data.models.length;
     if (!$("model").value && data.models.length) $("model").value = data.models[0];
-    status("settings-status", data.models.length ? `${data.models.length} models available. Choose one and save settings.` : "No models returned by this provider.");
+    $("models").value = data.models.includes($("model").value) ? $("model").value : "";
+    renderModelMetadata();
+    const failures = modelMetadataErrors.size;
+    status("settings-status", data.models.length
+      ? `${data.models.length} models available. Choose one and save settings.`
+        + (failures ? ` Capabilities could not be read for ${failures} model(s); select one to see its error.` : "")
+      : "No models returned by this provider.", failures > 0);
   } catch (error) { status("settings-status", error.message, true); }
   finally { $("load-models").disabled = false; }
 };
@@ -447,6 +541,7 @@ $("new-chat").onclick = () => {
   $("history-list").value = "";
   $("remote-consent").checked = false;
   $("include").checked = false;
+  $("compact-context").checked = false;
   $("question").value = "";
   status("status");
   renderConversation();
@@ -497,9 +592,8 @@ $("research").onsubmit = async (event) => {
   if (busy || !question || !savedSettings) return;
   const selection = activeSelection();
   if (!selection.model) { openSettings(); status("settings-status", "Choose a default model and save settings first.", true); return; }
-  if (selection.provider === "remote" && !$("remote-consent").checked) {
-    status("status", "Remote model consent is required before sending this conversation.", true);
-    $("remote-consent").focus();
+  if (selection.provider === "remote") {
+    status("status", "Remote models are temporarily disabled. Choose a local model in Settings and start a new chat.", true);
     return;
   }
   const request = {
@@ -507,7 +601,8 @@ $("research").onsubmit = async (event) => {
     risk_tolerance: savedSettings.options.default_risk_tolerance,
     horizon_years: savedSettings.options.default_horizon_years,
     include_portfolio: $("include").checked, consent_search: $("search-consent").checked,
-    consent_remote: $("remote-consent").checked,
+    consent_remote: false,
+    compact_context: $("compact-context").checked,
   };
   setBusy(true);
   let activityMonitor = null;

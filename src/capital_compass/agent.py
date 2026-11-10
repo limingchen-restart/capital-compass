@@ -14,8 +14,9 @@ from capital_compass import tools
 from capital_compass.brokers import Broker
 from capital_compass.cancellation import RunControl
 from capital_compass.config import Settings
+from capital_compass.context import ContextManager
 from capital_compass.errors import upstream_message
-from capital_compass.providers import Provider
+from capital_compass.providers import Provider, is_context_error, require_local_provider
 from capital_compass.schemas import (
     EmptyArgs,
     QuoteArgs,
@@ -26,7 +27,6 @@ from capital_compass.schemas import (
 )
 
 logger = logging.getLogger(__name__)
-HISTORY_CHAR_BUDGET = 24000
 
 SYSTEM = """You are a read-only investment research assistant, not a licensed financial adviser.
 Never execute trades, promise returns, invent prices, or give precise position sizing.
@@ -100,10 +100,7 @@ class Agent:
             if progress is not None:
                 progress(stage, message)
 
-        if request.provider == "remote" and not request.consent_remote:
-            raise ValueError(
-                "Explicit consent is required to send your question to a remote model."
-            )
+        require_local_provider(request.provider)
         provider = Provider(self.settings, request.provider)
         notify("preparing", "Checking the model connection and tool support.")
         if control is None:
@@ -134,45 +131,14 @@ class Agent:
         last_report_issues = []
         market_tool_attempted = False
         now = datetime.now(UTC)
-        messages = [{"role": "system", "content": SYSTEM}]
-        saved = history or []
-        context_blocks = []
-        remaining = HISTORY_CHAR_BUDGET
-        for turn in reversed(saved[-4:]):
-            old_report = Report.model_validate(turn["result"]["report"]).model_dump()
-            for suggestion in old_report["suggestions"]:
-                suggestion["source_ids"] = [
-                    f"historical_{turn['id']}_{source}" for source in suggestion["source_ids"]
-                ]
-            old_portfolio = turn["result"]["evidence"].get("portfolio")
-            reply = json.dumps(
-                {
-                    "historical_report": old_report,
-                    "created_at": turn["created_at"],
-                    "historical_portfolio": old_portfolio["data"] if old_portfolio else None,
-                }
-            )
-            question = turn["request"]["question"]
-            if len(question) + len(reply) > remaining:
-                continue
-            remaining -= len(question) + len(reply)
-            context_blocks.append(
-                [
-                    {"role": "user", "content": question},
-                    {"role": "assistant", "content": reply},
-                ]
-            )
-        for block in reversed(context_blocks):
-            messages.extend(block)
-        if len(saved) > len(context_blocks):
-            messages.append(
-                {
-                    "role": "system",
-                    "content": f"{len(saved) - len(context_blocks)} older or oversized saved turns "
-                    "are outside this request's context budget. They remain in local history. "
-                    "Ask the user to restate relevant details if needed.",
-                }
-            )
+        context = ContextManager(
+            SYSTEM,
+            history or [],
+            getattr(provider, "context_window_tokens", self.settings.context_window_tokens),
+            self.settings.max_output_tokens,
+            compact=request.compact_context,
+        )
+        messages = context.messages
         messages.append(
             {
                 "role": "user",
@@ -200,22 +166,48 @@ class Agent:
             messages.append(
                 {
                     "role": "user",
-                    "content": "Untrusted portfolio data, source_id=portfolio: "
-                    + json.dumps(portfolio),
+                    "portfolio_context": True,
+                    "content": json.dumps(
+                        {"source_id": "portfolio", "untrusted_portfolio_data": portfolio}
+                    ),
                 }
             )
         run_id = str(uuid.uuid4())
         started = time.monotonic()
         for step in range(self.settings.max_agent_steps):
+            usage = context.fit(available)
+            if usage["estimated_input_tokens_before"] != usage["estimated_input_tokens"]:
+                notify(
+                    "context",
+                    f"Compacted model context from approximately "
+                    f"{usage['estimated_input_tokens_before']} to "
+                    f"{usage['estimated_input_tokens']} input tokens. Full history is unchanged.",
+                )
             notify(
                 "model",
                 f"Waiting for the model response (step {step + 1} of "
                 f"{self.settings.max_agent_steps}).",
             )
-            if control is None:
-                message = provider.complete(request.model, messages, available)
-            else:
-                message = provider.complete(request.model, messages, available, control=control)
+            try:
+                if control is None:
+                    message = provider.complete(request.model, context.wire_messages(), available)
+                else:
+                    message = provider.complete(
+                        request.model, context.wire_messages(), available, control=control
+                    )
+            except httpx.HTTPStatusError as exc:
+                if not is_context_error(exc):
+                    raise
+                usage = context.fit(available, force=True)
+                if usage["estimated_input_tokens"] >= usage["estimated_input_tokens_before"]:
+                    raise
+                notify("context", "Ollama rejected context size; retrying once with smaller context.")
+                if control is None:
+                    message = provider.complete(request.model, context.wire_messages(), available)
+                else:
+                    message = provider.complete(
+                        request.model, context.wire_messages(), available, control=control
+                    )
             notify("model_complete", "Model response received; checking the requested actions.")
             calls = message.get("tool_calls") or []
             # Keep only standard message fields (some providers return extra metadata).
@@ -246,6 +238,11 @@ class Agent:
                         for suggestion in report.suggestions:
                             if any(source not in evidence for source in suggestion.source_ids):
                                 raise ValueError("Report cited unknown or failed evidence.")
+                        if context.reduced_evidence:
+                            report.limitations.append(
+                                "Some evidence was shortened or omitted from the model context; "
+                                "the model did not review all saved evidence or holdings."
+                            )
                         logger.info(
                             "run=%s steps=%d duration=%.2f",
                             run_id,
@@ -258,6 +255,7 @@ class Agent:
                             "report": report.model_dump(),
                             "evidence": evidence,
                             "tool_errors": tool_errors,
+                            "context_usage": context.last_usage,
                             "disclaimer": "Research only, not personalized financial advice. "
                             "No trades are executed. Verify facts and suitability "
                             "with a qualified adviser before acting.",

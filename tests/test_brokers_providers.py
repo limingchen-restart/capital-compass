@@ -1,3 +1,5 @@
+import json
+
 import httpx
 import pytest
 
@@ -163,3 +165,165 @@ def test_ollama_cloud_or_non_tool_model_rejected(monkeypatch, data):
     monkeypatch.setattr(providers.httpx, "Client", FakeClient)
     with pytest.raises(ValueError):
         providers.Provider(Settings(), "ollama").validate_model("test")
+
+
+def test_native_ollama_sets_effective_context_and_output_and_preserves_tool_protocol(monkeypatch):
+    original_client = httpx.Client
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        if request.url.path == "/api/show":
+            return httpx.Response(
+                200,
+                json={
+                    "capabilities": ["tools", "thinking", "completion"],
+                    "model_info": {
+                        "general.architecture": "qwen2",
+                        "qwen2.context_length": 8192,
+                        "vision.context_length": 77,
+                    },
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "thinking": "Private reasoning must not enter the working context.",
+                    "tool_calls": [
+                        {"function": {"name": "yahoo_quote", "arguments": {"symbol": "VTI"}}}
+                    ],
+                },
+                "prompt_eval_count": 123,
+            },
+        )
+
+    monkeypatch.setattr(
+        providers.httpx, "Client",
+        lambda **kwargs: original_client(transport=httpx.MockTransport(handle), **kwargs),
+    )
+    provider = providers.Provider(
+        Settings(_env_file=None, context_window_tokens=16384, max_output_tokens=1024),
+        "ollama",
+    )
+    provider.validate_model("deepseek-r1:14b")
+    answer = provider.complete("deepseek-r1:14b", [{"role": "user", "content": "Quote VTI"}], [])
+    assert provider.context_window_tokens == 8192
+    assert json.loads(answer["tool_calls"][0]["function"]["arguments"]) == {"symbol": "VTI"}
+    assert answer["tool_calls"][0]["id"]
+    assert "thinking" not in answer
+    provider.complete(
+        "deepseek-r1:14b",
+        [
+            {"role": "user", "content": "Quote VTI"}, answer,
+            {
+                "role": "tool", "tool_call_id": answer["tool_calls"][0]["id"],
+                "content": '{"source_id":"s1_1","data":{"close":100}}',
+            },
+        ],
+        [{"type": "function", "function": {"name": "yahoo_quote"}}],
+    )
+    payload = json.loads(requests[-1].content)
+    assert requests[-1].url.path == "/api/chat"
+    assert "authorization" not in requests[-1].headers
+    assert payload["stream"] is False
+    assert payload["options"] == {"num_ctx": 8192, "num_predict": 1024}
+    assert payload["messages"][1]["tool_calls"][0]["function"]["arguments"] == {"symbol": "VTI"}
+    assert payload["messages"][2]["tool_name"] == "yahoo_quote"
+    assert "tool_call_id" not in payload["messages"][2]
+    assert payload["tools"][0]["function"]["name"] == "yahoo_quote"
+
+
+def test_describe_model_reads_capabilities_without_generation_or_mutating_limits(monkeypatch):
+    provider = providers.Provider(Settings(_env_file=None), "ollama")
+    calls = []
+
+    def post(url, payload, timeout, control=None, *, authenticated):
+        calls.append((url, payload, authenticated))
+        return {
+            "capabilities": ["tools", "thinking", "completion"],
+            "model_info": {
+                "general.architecture": "qwen2",
+                "qwen2.context_length": 131072,
+                "vision.context_length": 77,
+            },
+            "details": {"parameter_size": "14.8B", "quantization_level": "Q4_K_M"},
+            "template": "private model template",
+            "system": "private model system prompt",
+        }
+
+    monkeypatch.setattr(provider, "_post", post)
+    metadata = provider.describe_model("deepseek-r1:14b")
+    assert calls == [
+        ("http://localhost:11434/api/show", {"model": "deepseek-r1:14b"}, False)
+    ]
+    assert metadata.capabilities == ["tools", "thinking", "completion"]
+    assert metadata.context_length == 131072
+    assert metadata.architecture == "qwen2"
+    assert metadata.parameter_size == "14.8B"
+    assert metadata.quantization_level == "Q4_K_M"
+    assert metadata.fetched_at.tzinfo is not None
+    assert "private" not in metadata.model_dump_json()
+    assert provider.context_window_tokens == 16384
+
+
+@pytest.mark.parametrize(
+    "payload, capabilities, cloud",
+    [
+        ({}, None, False),
+        ({"capabilities": ["embedding"]}, ["embedding"], False),
+        ({"capabilities": ["tools"], "remote_host": "example.com"}, ["tools"], True),
+    ],
+)
+def test_describe_unknown_unsupported_and_cloud_models_for_display(
+    monkeypatch, payload, capabilities, cloud
+):
+    provider = providers.Provider(Settings(_env_file=None), "ollama")
+    monkeypatch.setattr(provider, "_post", lambda *args, **kwargs: payload)
+    metadata = provider.describe_model("test")
+    assert metadata.capabilities == capabilities
+    assert metadata.context_length is None
+    assert metadata.is_cloud == cloud
+
+
+def test_runtime_validation_refreshes_capabilities_instead_of_trusting_prior_discovery(monkeypatch):
+    provider = providers.Provider(Settings(_env_file=None), "ollama")
+    responses = iter([{"capabilities": ["tools"]}, {"capabilities": ["completion"]}])
+    monkeypatch.setattr(provider, "_post", lambda *args, **kwargs: next(responses))
+    assert provider.describe_model("test").capabilities == ["tools"]
+    with pytest.raises(ValueError, match="did not advertise tool-calling support"):
+        provider.validate_model("test")
+
+
+def test_model_limit_cannot_exhaust_output_reserve(monkeypatch):
+    provider = providers.Provider(Settings(_env_file=None), "ollama")
+    monkeypatch.setattr(
+        provider, "_post",
+        lambda *args, **kwargs: {
+            "capabilities": ["tools"], "model_info": {"qwen2.context_length": 4096}
+        },
+    )
+    with pytest.raises(ValueError, match="Reduce Maximum output tokens"):
+        provider.validate_model("small-model")
+
+
+@pytest.mark.parametrize("kind", ["ollama", "remote"])
+def test_output_limit_is_explicit_instead_of_retrying_incomplete_responses(monkeypatch, kind):
+    provider = providers.Provider(
+        Settings(_env_file=None, remote_api_key="test-key", remote_auth="api_key"), kind
+    )
+    monkeypatch.setattr(
+        provider, "_post",
+        lambda *args, **kwargs: {
+            "done_reason": "length",
+            "message": {"content": "private partial response"},
+            "choices": [{
+                "finish_reason": "length", "message": {"content": "private partial response"}
+            }],
+        },
+    )
+    with pytest.raises(ValueError, match="Maximum output tokens") as error:
+        provider.complete("deepseek-r1:14b", [{"role": "user", "content": "Test"}], [])
+    assert "private" not in str(error.value)

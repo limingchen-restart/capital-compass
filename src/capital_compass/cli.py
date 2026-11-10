@@ -12,7 +12,7 @@ from pydantic import ValidationError
 from capital_compass.agent import Agent
 from capital_compass.config import Settings
 from capital_compass.errors import upstream_message
-from capital_compass.providers import Provider
+from capital_compass.providers import Provider, require_local_provider
 from capital_compass.schemas import ResearchRequest
 from capital_compass.settings_store import load_runtime_settings
 from capital_compass.web import create_app
@@ -33,11 +33,12 @@ def serve(port: Annotated[int, typer.Option(min=1024, max=65535)] = 8000):
 
 @app.command()
 def models(provider: str = "ollama"):
-    """List model IDs exposed by the selected provider."""
+    """List model IDs exposed by local Ollama (remote models are disabled)."""
     if provider not in ("ollama", "remote"):
         raise typer.BadParameter("Provider must be ollama or remote.")
     settings = Settings()
     try:
+        require_local_provider(provider)
         settings = load_runtime_settings(settings)
         typer.echo(json.dumps(Provider(settings, provider).models(), indent=2))
     except (ValueError, httpx.HTTPError) as exc:
@@ -56,11 +57,13 @@ def research(
     include_portfolio: bool = False,
     consent_remote: bool = False,
     consent_search: bool = False,
+    compact_context: bool = False,
 ):
-    """Research a question; print a structured JSON report with evidence."""
+    """Research with local Ollama; print a structured report (remote models are disabled)."""
     logging.basicConfig(level=logging.INFO)
     settings = Settings()
     try:
+        require_local_provider(provider)
         settings = load_runtime_settings(settings)
         request = ResearchRequest(
             question=question,
@@ -71,6 +74,7 @@ def research(
             include_portfolio=include_portfolio,
             consent_remote=consent_remote,
             consent_search=consent_search,
+            compact_context=compact_context,
         )
         typer.echo(json.dumps(Agent(settings).run(request), indent=2))
     except (ValidationError, ValueError, httpx.HTTPError) as exc:
