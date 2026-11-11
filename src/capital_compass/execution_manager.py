@@ -18,6 +18,7 @@ from capital_compass.execution import (
     StepStatus,
 )
 from capital_compass.schemas import ResearchRequest
+from capital_compass.secure_storage import StorageProtectionError
 
 if TYPE_CHECKING:
     from capital_compass.history import History
@@ -190,12 +191,17 @@ class ExecutionStateManager:
             "JOIN turns t ON t.id=e.turn_id WHERE t.status='pending'"
         ).fetchall():
             try:
-                state = self.read_state(row["state_json"])
+                state = self._read_execution(row["state_json"], row["turn_id"])
+            except StorageProtectionError:
+                raise
             except ValueError:
                 logger.error("Cannot recover invalid execution checkpoint turn_id=%s", row["turn_id"])
                 db.execute(
                     "UPDATE turns SET status='failed',error=? WHERE id=?",
-                    ("Saved execution checkpoint is invalid or incompatible. Start a new message.",
+                    (self._store().encode(
+                        "Saved execution checkpoint is invalid or incompatible. Start a new message.",
+                        f"turns:{row['turn_id']}:error",
+                     ),
                      row["turn_id"]),
                 )
                 continue
@@ -207,21 +213,36 @@ class ExecutionStateManager:
             self._write(db, row["turn_id"], state)
             db.execute(
                 "UPDATE turns SET status='interrupted',error=? WHERE id=?",
-                ("Server restarted. Resume this execution from its last checkpoint.", row["turn_id"]),
+                (self._store().encode(
+                    "Server restarted. Resume this execution from its last checkpoint.",
+                    f"turns:{row['turn_id']}:error",
+                 ), row["turn_id"]),
             )
-        db.execute(
-            "UPDATE turns SET status='failed',error=? WHERE status='pending'",
-            ("Server restarted before this reply completed. Please retry.",),
-        )
+        for row in db.execute("SELECT id FROM turns WHERE status='pending'").fetchall():
+            db.execute(
+                "UPDATE turns SET status='failed',error=? WHERE id=?",
+                (self._store().encode(
+                    "Server restarted before this reply completed. Please retry.",
+                    f"turns:{row['id']}:error",
+                 ), row["id"]),
+            )
 
-    @staticmethod
-    def _write(db: sqlite3.Connection, turn_id: int, state: ExecutionState):
+    def _write(self, db: sqlite3.Connection, turn_id: int, state: ExecutionState):
         state = ExecutionState.model_validate(state.model_dump())
         db.execute(
             "INSERT INTO executions(turn_id,state_json,updated_at) VALUES(?,?,?) "
             "ON CONFLICT(turn_id) DO UPDATE SET "
             "state_json=excluded.state_json,updated_at=excluded.updated_at",
-            (turn_id, state.model_dump_json(), state.updated_at),
+            (turn_id, self._store().encode(
+                state.model_dump_json(), f"executions:{turn_id}:state"
+             ), state.updated_at),
+        )
+
+    def _read_execution(
+        self, payload: str, turn_id: int, status: str | None = None,
+    ) -> ExecutionState:
+        return self.read_state(
+            self._store().decode(payload, f"executions:{turn_id}:state"), status
         )
 
     def _store(self) -> "History":
@@ -236,13 +257,15 @@ class ExecutionStateManager:
             ).fetchone()
             if turn is None or turn["status"] != "pending":
                 raise ExecutionConflict("This execution is no longer active.")
-            if ResearchRequest.model_validate_json(turn["request_json"]) != state.request:
+            if ResearchRequest.model_validate_json(self._store().decode(
+                turn["request_json"], f"turns:{turn_id}:request"
+            )) != state.request:
                 raise ExecutionConflict("Execution checkpoint does not match its saved request.")
             previous = db.execute(
                 "SELECT state_json FROM executions WHERE turn_id=?", (turn_id,)
             ).fetchone()
             if previous is not None:
-                old = self.read_state(previous["state_json"])
+                old = self._read_execution(previous["state_json"], turn_id)
                 if (
                     old.run_id != state.run_id or old.config != state.config
                     or state.steps_used < old.steps_used
@@ -266,13 +289,26 @@ class ExecutionStateManager:
                         raise ExecutionConflict("Previously recorded execution steps cannot be rewritten.")
             self._write(db, turn_id, state)
 
-    def summary_db(self, db: sqlite3.Connection, turn_id: int, status: str):
+    @staticmethod
+    def _summary(state: ExecutionState, turn_id: int, context_after_turn: int) -> dict:
+        result = state.summary()
+        result["context_cleared"] = turn_id <= context_after_turn
+        if result["context_cleared"]:
+            result["can_resume"] = False
+        return result
+
+    def summary_db(
+        self, db: sqlite3.Connection, turn_id: int, status: str, context_after_turn: int = 0,
+    ):
         row = db.execute("SELECT state_json FROM executions WHERE turn_id=?", (turn_id,)).fetchone()
-        return self.read_state(row["state_json"], status).summary() if row else None
+        return self._summary(
+            self._read_execution(row["state_json"], turn_id, status), turn_id, context_after_turn
+        ) if row else None
 
     def _execution_row(self, db: sqlite3.Connection, conversation_id: str, turn_id: int):
         row = db.execute(
-            "SELECT t.status,t.request_json,e.state_json FROM turns t "
+            "SELECT t.status,t.request_json,e.state_json,c.context_after_turn FROM turns t "
+            "JOIN conversations c ON c.id=t.conversation_id "
             "LEFT JOIN executions e ON e.turn_id=t.id "
             "WHERE t.id=? AND t.conversation_id=?", (turn_id, conversation_id),
         ).fetchone()
@@ -285,8 +321,8 @@ class ExecutionStateManager:
     def execution(self, conversation_id: str, turn_id: int, *, records: bool = False) -> dict:
         with self._store()._db() as db:
             row = self._execution_row(db, conversation_id, turn_id)
-            state = self.read_state(row["state_json"], row["status"])
-            result = state.summary()
+            state = self._read_execution(row["state_json"], turn_id, row["status"])
+            result = self._summary(state, turn_id, row["context_after_turn"])
             if records:
                 result.update(
                     plans=[plan.model_dump() for plan in state.plans],
@@ -301,10 +337,16 @@ class ExecutionStateManager:
             row = self._execution_row(db, conversation_id, turn_id)
             if row["status"] not in {"failed", "interrupted"}:
                 raise ExecutionConflict("Only failed or interrupted checkpointed runs can resume.")
-            state = self.read_state(row["state_json"], row["status"])
+            if turn_id <= row["context_after_turn"]:
+                raise ExecutionConflict(
+                    "This execution predates Clear context and cannot resume. Start a new message."
+                )
+            state = self._read_execution(row["state_json"], turn_id, row["status"])
             if not state.resumable:
                 raise ExecutionConflict("Execution exhausted its original step budget; start a new message.")
-            if state.request != ResearchRequest.model_validate_json(row["request_json"]):
+            if state.request != ResearchRequest.model_validate_json(self._store().decode(
+                row["request_json"], f"turns:{turn_id}:request"
+            )):
                 raise ExecutionConflict("Execution request does not match its checkpoint.")
             if db.execute(
                 "UPDATE turns SET status='pending',error=NULL WHERE id=? AND status=?",
@@ -338,7 +380,7 @@ class ExecutionStateManager:
                 "completed" if result is not None else "stopped" if stopped else "failed"
             )
             if row["state_json"] is not None:
-                state = self.read_state(row["state_json"], row["status"])
+                state = self._read_execution(row["state_json"], turn_id, row["status"])
                 state.result = deepcopy(result) if result is not None else state.result
                 if result is not None:
                     state.phase = "completed"
@@ -352,7 +394,14 @@ class ExecutionStateManager:
                 self._write(db, turn_id, state)
             db.execute(
                 "UPDATE turns SET result_json=?,status=?,error=? WHERE id=?",
-                (json.dumps(result) if result is not None else None, status, error, turn_id),
+                (
+                    self._store().encode(json.dumps(result), f"turns:{turn_id}:result")
+                    if result is not None else None,
+                    status,
+                    self._store().encode(error, f"turns:{turn_id}:error")
+                    if error is not None else None,
+                    turn_id,
+                ),
             )
 
     def stop(self, turn_id: int):

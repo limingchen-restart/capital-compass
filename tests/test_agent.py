@@ -6,6 +6,7 @@ import pytest
 from capital_compass import agent
 from capital_compass.config import Settings
 from capital_compass.context import estimate_tokens
+from capital_compass.execution import ExecutionConfig, ExecutionState
 from capital_compass.schemas import ResearchRequest
 
 
@@ -46,10 +47,10 @@ def fake_provider(monkeypatch, responses):
         def __init__(self, *args):
             pass
 
-        def validate_model(self, model):
+        def validate_model(self, model, *, structured_tools=False):
             pass
 
-        def complete(self, model, messages, tools):
+        def complete(self, model, messages, tools, *, structured_tools=False):
             self.messages = messages
             return next(responses)
 
@@ -71,10 +72,10 @@ def test_compacted_evidence_stays_complete_in_result_and_adds_limitation(monkeyp
         def __init__(self, *args):
             pass
 
-        def validate_model(self, model):
+        def validate_model(self, model, *, structured_tools=False):
             pass
 
-        def complete(self, model, messages, tools):
+        def complete(self, model, messages, tools, *, structured_tools=False):
             captured.append(messages)
             return next(responses)
 
@@ -107,10 +108,10 @@ def test_context_size_retries_once_but_other_400s_are_not_retried(monkeypatch, d
         def __init__(self, *args):
             pass
 
-        def validate_model(self, model):
+        def validate_model(self, model, *, structured_tools=False):
             pass
 
-        def complete(self, model, messages, tools):
+        def complete(self, model, messages, tools, *, structured_tools=False):
             seen.append(messages)
             if len(seen) == 1:
                 response = httpx.Response(
@@ -146,10 +147,10 @@ def test_context_retry_is_bounded_even_if_provider_keeps_rejecting(monkeypatch):
         def __init__(self, *args):
             pass
 
-        def validate_model(self, model):
+        def validate_model(self, model, *, structured_tools=False):
             pass
 
-        def complete(self, model, messages, tools):
+        def complete(self, model, messages, tools, *, structured_tools=False):
             calls.append(messages)
             httpx.Response(
                 400, json={"error": "context length exceeded"},
@@ -194,7 +195,39 @@ def test_quote_and_validated_report(monkeypatch):
     assert result["run_id"]
 
 
-def test_native_prose_switches_once_to_json_actions_and_preserves_evidence(monkeypatch):
+def test_new_runs_use_json_from_first_request_and_initial_plan(monkeypatch):
+    seen, saved = [], []
+    responses = iter([
+        {"tool_calls": [{"name": "yahoo_quote", "arguments": {"symbol": "VTI"}}]},
+        {"tool_calls": [{"name": "submit_report", "arguments": report(["s1_1"])}]},
+    ])
+
+    def post(self, url, payload, *args, **kwargs):
+        if url.endswith("/api/show"):
+            return {"capabilities": ["completion"]}
+        assert url.endswith("/api/chat")
+        seen.append(payload)
+        return {"message": {"content": json.dumps(next(responses))}}
+
+    monkeypatch.setattr(agent.Provider, "_post", post)
+    monkeypatch.setattr(agent.tools, "quote", lambda symbol: {"close": 100})
+    result = agent.Agent(Settings(_env_file=None, max_agent_steps=2)).run(
+        request(), checkpoint=lambda state: saved.append(state.model_copy(deep=True))
+    )
+    assert len(seen) == 2
+    assert result["tool_protocol"] == "json"
+    assert saved[0].structured_tools
+    assert saved[0].plans[0].tool_protocol == "json"
+    assert saved[-1].records[0].input["tool_protocol"] == "json"
+    assert not saved[-1].errors
+    assert all("format" in payload and "tools" not in payload for payload in seen)
+    assert saved[-1].records[2].input["available_tools"] == ["submit_report"]
+    assert result["context_usage"]["estimated_input_tokens"] == estimate_tokens(
+        seen[-1]["messages"], []
+    )
+
+
+def test_resumed_native_prose_switches_once_to_json_actions_and_preserves_evidence(monkeypatch):
     seen = []
     events = []
     responses = iter([
@@ -206,7 +239,7 @@ def test_native_prose_switches_once_to_json_actions_and_preserves_evidence(monke
         def __init__(self, *args):
             pass
 
-        def validate_model(self, model):
+        def validate_model(self, model, *, structured_tools=False):
             pass
 
         def complete(self, model, messages, tools, *, structured_tools=False):
@@ -217,8 +250,16 @@ def test_native_prose_switches_once_to_json_actions_and_preserves_evidence(monke
 
     monkeypatch.setattr(agent, "Provider", FakeProvider)
     monkeypatch.setattr(agent.tools, "quote", lambda symbol: {"symbol": symbol, "close": 100})
-    result = agent.Agent(Settings(_env_file=None, max_agent_steps=3)).run(
-        request(), progress=lambda stage, message: events.append((stage, message))
+    config = Settings(_env_file=None, max_agent_steps=3)
+    legacy = ExecutionState(
+        request=request(),
+        config=ExecutionConfig(**{
+            field: getattr(config, field) for field in ExecutionConfig.model_fields
+        }),
+    )
+    result = agent.Agent(config).run(
+        request(), resume=legacy,
+        progress=lambda stage, message: events.append((stage, message)),
     )
     assert [mode for mode, _, _ in seen] == [False, True, True]
     assert result["tool_protocol"] == "json"
@@ -242,47 +283,6 @@ def test_invalid_json_protocol_gets_one_repair_not_eight_prose_retries(
     modes = []
     responses = iter([
         call("yahoo_quote", {"symbol": "VTI"}),
-        call("submit_report", report(["s3_1"])),
-    ])
-
-    class FakeProvider:
-        def __init__(self, *args):
-            pass
-
-        def validate_model(self, model):
-            pass
-
-        def complete(self, model, messages, tools, *, structured_tools=False):
-            modes.append(structured_tools)
-            if not structured_tools:
-                return {"content": "No native tool calls"}
-            if len(modes) == 2 or not repair_succeeds:
-                raise agent.ToolProtocolError("Return a valid JSON tool_calls array.")
-            return next(responses)
-
-    monkeypatch.setattr(agent, "Provider", FakeProvider)
-    monkeypatch.setattr(agent.tools, "quote", lambda symbol: {"close": 100})
-    if repair_succeeds:
-        result = agent.Agent(Settings(_env_file=None)).run(request())
-        assert result["report"]["suggestions"][0]["source_ids"] == ["s3_1"]
-        assert modes == [False, True, True, True]
-    else:
-        with pytest.raises(ValueError, match="could not produce tool actions"):
-            agent.Agent(Settings(_env_file=None)).run(request())
-        assert modes == [False, True, True]
-
-
-@pytest.mark.parametrize("invalid_field", ["citation", "action"])
-def test_json_actions_still_validate_and_repair_reports(monkeypatch, invalid_field):
-    invalid_report = report(["s2_1"])
-    if invalid_field == "citation":
-        invalid_report["suggestions"][0]["source_ids"] = ["unknown"]
-    else:
-        invalid_report["suggestions"][0]["action"] = "buy"
-    responses = iter([
-        {"content": "No native tool calls"},
-        call("yahoo_quote", {"symbol": "VTI"}),
-        call("submit_report", invalid_report),
         call("submit_report", report(["s2_1"])),
     ])
 
@@ -290,7 +290,47 @@ def test_json_actions_still_validate_and_repair_reports(monkeypatch, invalid_fie
         def __init__(self, *args):
             pass
 
-        def validate_model(self, model):
+        def validate_model(self, model, *, structured_tools=False):
+            pass
+
+        def complete(self, model, messages, tools, *, structured_tools=False):
+            modes.append(structured_tools)
+            if not structured_tools:
+                return {"content": "No native tool calls"}
+            if len(modes) == 1 or not repair_succeeds:
+                raise agent.ToolProtocolError("Return a valid JSON tool_calls array.")
+            return next(responses)
+
+    monkeypatch.setattr(agent, "Provider", FakeProvider)
+    monkeypatch.setattr(agent.tools, "quote", lambda symbol: {"close": 100})
+    if repair_succeeds:
+        result = agent.Agent(Settings(_env_file=None)).run(request())
+        assert result["report"]["suggestions"][0]["source_ids"] == ["s2_1"]
+        assert modes == [True, True, True]
+    else:
+        with pytest.raises(ValueError, match="could not produce tool actions"):
+            agent.Agent(Settings(_env_file=None)).run(request())
+        assert modes == [True, True]
+
+
+@pytest.mark.parametrize("invalid_field", ["citation", "action"])
+def test_json_actions_still_validate_and_repair_reports(monkeypatch, invalid_field):
+    invalid_report = report(["s1_1"])
+    if invalid_field == "citation":
+        invalid_report["suggestions"][0]["source_ids"] = ["unknown"]
+    else:
+        invalid_report["suggestions"][0]["action"] = "buy"
+    responses = iter([
+        call("yahoo_quote", {"symbol": "VTI"}),
+        call("submit_report", invalid_report),
+        call("submit_report", report(["s1_1"])),
+    ])
+
+    class FakeProvider:
+        def __init__(self, *args):
+            pass
+
+        def validate_model(self, model, *, structured_tools=False):
             pass
 
         def complete(self, model, messages, tools, *, structured_tools=False):
@@ -299,25 +339,24 @@ def test_json_actions_still_validate_and_repair_reports(monkeypatch, invalid_fie
     monkeypatch.setattr(agent, "Provider", FakeProvider)
     monkeypatch.setattr(agent.tools, "quote", lambda symbol: {"close": 100})
     result = agent.Agent(Settings(_env_file=None, max_agent_steps=4)).run(request())
-    assert result["report"]["suggestions"][0]["source_ids"] == ["s2_1"]
+    assert result["report"]["suggestions"][0]["source_ids"] == ["s1_1"]
     assert result["tool_errors"][0]["error_type"] == (
         "ValueError" if invalid_field == "citation" else "ValidationError"
     )
 
 
-def test_json_fallback_does_not_authorize_search_without_consent(monkeypatch):
+def test_json_mode_does_not_authorize_search_without_consent(monkeypatch):
     responses = iter([
-        {"content": "No native tool calls"},
         call("web_search", {"symbol": "VTI", "topic": "news"}),
         call("yahoo_quote", {"symbol": "VTI"}),
-        call("submit_report", report(["s3_1"])),
+        call("submit_report", report(["s2_1"])),
     ])
 
     class FakeProvider:
         def __init__(self, *args):
             pass
 
-        def validate_model(self, model):
+        def validate_model(self, model, *, structured_tools=False):
             pass
 
         def complete(self, model, messages, tools, *, structured_tools=False):
@@ -328,33 +367,33 @@ def test_json_fallback_does_not_authorize_search_without_consent(monkeypatch):
     monkeypatch.setattr(agent.tools, "search", lambda *args: pytest.fail("Unauthorized search"))
     result = agent.Agent(Settings(_env_file=None, max_agent_steps=4)).run(request())
     assert result["tool_errors"][0]["tool"] == "web_search"
-    assert set(result["evidence"]) == {"s3_1"}
+    assert set(result["evidence"]) == {"s2_1"}
 
 
 def test_json_context_retry_preserves_protocol_and_still_repairs_invalid_envelope(monkeypatch):
     modes = []
     responses = iter([
         call("yahoo_quote", {"symbol": "VTI"}),
-        call("submit_report", report(["s3_1"])),
+        call("submit_report", report(["s2_1"])),
     ])
 
     class FakeProvider:
         def __init__(self, *args):
             pass
 
-        def validate_model(self, model):
+        def validate_model(self, model, *, structured_tools=False):
             pass
 
         def complete(self, model, messages, tools, *, structured_tools=False):
             modes.append(structured_tools)
             if not structured_tools:
                 return {"content": "No native tool calls"}
-            if len(modes) == 2:
+            if len(modes) == 1:
                 httpx.Response(
                     400, json={"error": "context length exceeded"},
                     request=httpx.Request("POST", "http://localhost:11434/api/chat"),
                 ).raise_for_status()
-            if len(modes) == 3:
+            if len(modes) == 2:
                 raise agent.ToolProtocolError("Return a valid JSON tool_calls array.")
             return next(responses)
 
@@ -367,8 +406,8 @@ def test_json_context_retry_preserves_protocol_and_still_repairs_invalid_envelop
         "result": {"report": old_report, "evidence": {}},
     }]
     result = agent.Agent(Settings(_env_file=None)).run(request(), history=history)
-    assert modes == [False, True, True, True, True]
-    assert result["report"]["suggestions"][0]["source_ids"] == ["s3_1"]
+    assert modes == [True, True, True, True]
+    assert result["report"]["suggestions"][0]["source_ids"] == ["s2_1"]
 
 
 def test_final_step_only_advertises_report_and_rejects_more_research(monkeypatch):
@@ -378,10 +417,10 @@ def test_final_step_only_advertises_report_and_rejects_more_research(monkeypatch
         def __init__(self, *args):
             pass
 
-        def validate_model(self, model):
+        def validate_model(self, model, *, structured_tools=False):
             pass
 
-        def complete(self, model, messages, tools):
+        def complete(self, model, messages, tools, *, structured_tools=False):
             seen.append(tools)
             return call("yahoo_quote", {"symbol": "VTI"})
 
@@ -590,10 +629,10 @@ def test_runtime_date_context_is_authoritative_and_timezone_explicit(monkeypatch
         def __init__(self, *args):
             pass
 
-        def validate_model(self, model):
+        def validate_model(self, model, *, structured_tools=False):
             pass
 
-        def complete(self, model, messages, tools):
+        def complete(self, model, messages, tools, *, structured_tools=False):
             seen.append(messages[1]["content"])
             return (
                 call("yahoo_quote", {"symbol": "VTI"})
@@ -642,10 +681,10 @@ def test_general_comparison_without_personal_details_preserves_assumptions_and_c
         def __init__(self, *args):
             pass
 
-        def validate_model(self, model):
+        def validate_model(self, model, *, structured_tools=False):
             pass
 
-        def complete(self, model, messages, tools):
+        def complete(self, model, messages, tools, *, structured_tools=False):
             messages_seen.append(messages[1]["content"])
             return next(responses)
 
@@ -681,10 +720,10 @@ def test_report_validation_feedback_enables_repair_without_leaking_inputs(monkey
         def __init__(self, *args):
             pass
 
-        def validate_model(self, model):
+        def validate_model(self, model, *, structured_tools=False):
             pass
 
-        def complete(self, model, messages, tools):
+        def complete(self, model, messages, tools, *, structured_tools=False):
             if messages[-1]["role"] == "tool":
                 feedback_seen.append(json.loads(messages[-1]["content"]))
             return next(replies)

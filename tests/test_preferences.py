@@ -44,7 +44,9 @@ def test_legacy_model_preference_without_metadata_remains_readable(tmp_path):
     with sqlite3.connect(path) as db:
         db.execute(
             "UPDATE preferences SET value=? WHERE key='model'",
-            (json.dumps({"provider": "ollama", "model": "old-model"}),),
+            (store.encode(
+                json.dumps({"provider": "ollama", "model": "old-model"}), "preferences:model"
+             ),),
         )
     assert History(path).model_preference().metadata is None
     assert History(path).model_preference().model == "old-model"

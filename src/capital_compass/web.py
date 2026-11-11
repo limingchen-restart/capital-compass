@@ -268,6 +268,18 @@ def create_app(
         finally:
             research_lock.release()
 
+    @app.post(
+        "/api/conversations/{conversation_id}/context/clear", dependencies=[Depends(authorize)],
+    )
+    def clear_conversation_context(conversation_id: str):
+        if not research_lock.acquire(blocking=False):
+            raise HTTPException(409, "Wait for the active reply before clearing context.")
+        try:
+            history.clear_context(conversation_id)
+            return history.get(conversation_id)
+        finally:
+            research_lock.release()
+
     @app.post("/api/conversations/{conversation_id}/stop", dependencies=[Depends(authorize)])
     def stop_conversation(conversation_id: str, body: StopRequest):
         history.get(conversation_id)
@@ -312,6 +324,7 @@ def create_app(
             prior = [
                 turn for turn in conversation["turns"]
                 if turn["status"] == "completed" and turn["id"] < turn_id
+                and turn["id"] > conversation["context_after_turn"]
             ]
             return execute_turn(
                 configuration.snapshot(), state.request, prior, conversation_id, turn_id, state
@@ -415,7 +428,11 @@ def create_app(
                     "Explicit consent is required to send conversation context remotely."
                 )
             request = ResearchRequest.model_validate(body.model_dump(exclude={"conversation_id"}))
-            prior = [turn for turn in conversation["turns"] if turn["status"] == "completed"]
+            prior = [
+                turn for turn in conversation["turns"]
+                if turn["status"] == "completed"
+                and turn["id"] > conversation["context_after_turn"]
+            ]
             turn_id = history.append(body.conversation_id, request)
             return execute_turn(snapshot, request, prior, body.conversation_id, turn_id)
         finally:

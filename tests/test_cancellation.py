@@ -69,10 +69,10 @@ def test_stopping_during_read_only_tool_prevents_all_further_agent_steps(monkeyp
         def __init__(self, *args):
             pass
 
-        def validate_model(self, model, control):
+        def validate_model(self, model, control, *, structured_tools=False):
             control.check()
 
-        def complete(self, model, messages, tools, control):
+        def complete(self, model, messages, tools, control, *, structured_tools=False):
             calls.append("model")
             return {
                 "tool_calls": [

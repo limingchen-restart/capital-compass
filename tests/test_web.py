@@ -153,7 +153,8 @@ def test_unconfigured_broker_shows_actionable_error():
         response = c.post("/api/broker/link", headers={"X-Session-Token": token})
         assert response.status_code == 400
         assert "PLAID_CLIENT_ID" in response.json()["detail"]
-        assert "restart the server" in response.json()["detail"]
+        assert "Settings > Brokers" in response.json()["detail"]
+        assert ".env" not in response.json()["detail"]
 
 
 def test_foreign_origin_and_host_denied():

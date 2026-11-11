@@ -15,12 +15,14 @@
       <label class="sr-only" for="history-list">Conversation history</label>
       <select id="history-list" title="Conversation history"><option value="">History</option></select>
       <button id="new-chat" class="secondary" type="button">+ New chat</button>
+      <button id="clear-context" class="quiet" type="button" disabled title="Exclude earlier messages from future model context; keep saved history">Clear context</button>
       <button id="delete-chat" class="quiet" type="button" disabled title="Delete current conversation">Delete chat</button>
       <button id="open-settings" class="secondary" type="button">Settings</button>
     </nav>
   </header>
   <main class="chat-panel">
     <div class="chat-heading"><span class="eyebrow">YOUR RESEARCH ASSISTANT</span><button id="active-model" class="model-chip" type="button">Choose a model</button></div>
+    <p id="context-notice" class="hint" hidden>Earlier messages remain saved but are excluded from model context. Older executions cannot resume.</p>
     <div id="chat-scroll" class="chat-scroll">
       <section id="empty-state" class="empty-state">
         <div class="welcome-mark" aria-hidden="true">C</div>
@@ -75,7 +77,7 @@
           <h3>Model connection</h3><p class="hint">Choose a default for new chats. Existing chats keep their original model.</p>
           <p class="hint">Remote models are temporarily disabled until authentication is resolved. Saved remote settings and chats are preserved.</p>
           <label>Provider<select id="provider"><option value="ollama">Ollama - local</option></select></label>
-          <div id="local-fields"><label>Ollama base URL<input id="ollama-url" type="url" required></label><p class="hint">Ollama must be running locally with a tool-capable model.</p></div>
+          <div id="local-fields"><label>Ollama base URL<input id="ollama-url" type="url" required></label><p class="hint">Ollama must be running locally with a completion-capable model. Research starts with JSON tool actions.</p></div>
           <div id="remote-fields" hidden>
             <label>API base URL<input id="remote-url" type="url"></label>
             <label>Authentication<select id="remote-auth"><option value="api_key">API key</option><option value="azure_cli">Azure CLI (az login)</option></select></label>
@@ -113,7 +115,7 @@
           <details class="advanced"><summary>Agent limits</summary><div class="grid"><label>Model timeout (seconds)<input id="model-timeout" type="number" min="30" max="3600" required></label><label>Maximum steps<input id="max-steps" type="number" min="2" max="20" required></label></div></details>
           <div class="grid"><label>Context window tokens<input id="context-window" type="number" min="4096" max="131072" required></label><label>Maximum output tokens<input id="max-output" type="number" min="256" max="32768" required></label></div>
           <p class="hint">Context is checked before every model call, including tool schemas and results. Output (including reasoning) and 512 safety tokens are reserved. Ollama receives explicit context/output limits, capped at the model's advertised context maximum. Larger windows use more memory. Compact context shortens history and large evidence without deleting saved data; estimates are not exact tokenizer counts.</p>
-          <p class="hint">Chats and reports are saved locally and may contain financial data. Local history is not encrypted by the app. Turning off Use portfolio does not erase prior context; start a new chat to leave it behind.</p>
+          <p class="hint">Sensitive history fields are encrypted with an OS-protected key; IDs, timestamps and status remain visible. Turning off Use portfolio does not remove older snapshots. Clear context excludes earlier messages from future research without deleting saved history.</p>
         </section>
       </div>
     </div>

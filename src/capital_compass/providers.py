@@ -256,13 +256,21 @@ class Provider:
             fetched_at=datetime.now(UTC),
         )
 
-    def validate_model(self, model: str, control: RunControl | None = None) -> None:
+    def validate_model(
+        self, model: str, control: RunControl | None = None, *, structured_tools: bool = False,
+    ) -> None:
         if self.kind != "ollama":
             return
         metadata = self.describe_model(model, control)
         if metadata.is_cloud:
             raise ValueError("Ollama cloud models require the remote provider and remote consent.")
-        if "tools" not in (metadata.capabilities or []):
+        if structured_tools and "completion" not in (metadata.capabilities or []):
+            raise ValueError(
+                "Ollama /api/show did not advertise completion support for the selected "
+                "model. JSON tool actions require a completion-capable model. "
+                "Check its capabilities with ollama show and update Ollama or select another model."
+            )
+        if not structured_tools and "tools" not in (metadata.capabilities or []):
             raise ValueError(
                 "Ollama /api/show did not advertise tool-calling support for the selected "
                 "model. Check its capabilities with ollama show and update Ollama or select "

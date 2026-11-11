@@ -170,6 +170,37 @@ def test_ollama_cloud_or_non_tool_model_rejected(monkeypatch, data):
         providers.Provider(Settings(), "ollama").validate_model("test")
 
 
+@pytest.mark.parametrize(
+    "metadata, allowed",
+    [
+        ({"capabilities": ["completion"]}, True),
+        ({"capabilities": ["completion", "tools"]}, True),
+        ({"capabilities": ["tools"]}, False),
+        ({"capabilities": ["embedding"]}, False),
+        ({}, False),
+        ({"capabilities": ["completion"], "remote_model": "cloud-model"}, False),
+    ],
+)
+def test_json_mode_requires_completion_not_native_tools_and_still_rejects_cloud(
+    monkeypatch, metadata, allowed
+):
+    provider = providers.Provider(
+        Settings(_env_file=None, context_window_tokens=16384, max_output_tokens=1024),
+        "ollama",
+    )
+    metadata = {
+        **metadata,
+        "model_info": {"general.architecture": "qwen2", "qwen2.context_length": 8192},
+    }
+    monkeypatch.setattr(provider, "_post", lambda *args, **kwargs: metadata)
+    if allowed:
+        provider.validate_model("test", structured_tools=True)
+        assert provider.context_window_tokens == 8192
+    else:
+        with pytest.raises(ValueError, match="completion support|cloud models"):
+            provider.validate_model("test", structured_tools=True)
+
+
 def test_native_ollama_sets_effective_context_and_output_and_preserves_tool_protocol(monkeypatch):
     original_client = httpx.Client
     requests = []

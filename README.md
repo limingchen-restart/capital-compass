@@ -64,7 +64,10 @@ broker connection and research defaults.
 The project folder is now `CapitalCompass`, the Python package is
 `capital_compass`, and the installed CLI is `capital-compass`.
 
-Existing chats, defaults, broker connections and secrets remain compatible.
+Broker connections and saved connection settings retain their credential
+identifiers. The protected history format is new: older plaintext databases
+are rejected, not migrated or deleted. Set `HISTORY_DB_PATH` to a new file to
+start protected history; retain the old file separately only if needed.
 The default database stays at `%LOCALAPPDATA%\FinanceAgent\history.sqlite3`,
 and OS credential services retain their legacy `finance-agent.settings` and
 `finance-agent.plaid.*` identifiers. These are stable storage keys, not product
@@ -107,9 +110,14 @@ Click **Save settings** to apply changes immediately; no server restart is
 needed. Connection options and API secrets are stored through `keyring` in the OS
 credential store, not browser storage or chat history. Saved keys are never
 returned to the browser: blank password inputs preserve them; explicit removal
-checkboxes clear them. Unavailable credential storage causes an explicit error.
+checkboxes clear them. Only directly selected Windows Credential Manager, macOS
+Keychain, Secret Service or KWallet backends are allowed. Plaintext, fallback,
+chained or unavailable credential storage causes an explicit error.
 
-`.env` remains the startup baseline. Once settings are saved, the saved options
+`.env` remains the startup baseline for **non-secret settings only**. Nonempty
+`REMOTE_API_KEY`, `PLAID_SECRET` or `TAVILY_API_KEY` values in `.env` are rejected;
+remove those values and save secrets through Settings. Process environment
+variables remain supported for session-only credentials. Once settings are saved, the saved options
 and credentials override their corresponding environment values for both web
 and CLI; later `.env` edits will not replace those overrides. Change them in
 Settings instead. Changing the default model does not change an existing chat.
@@ -161,9 +169,10 @@ Uvicorn 0.36 or newer is required for the custom loop factory.
 
 ### Model selection
 
-* **Ollama:** install/start [Ollama](https://ollama.com), pull a model with tool
-  calling (for example `ollama pull qwen3:8b`), select Ollama in Settings and load available
-  models. The app verifies tool support and rejects Ollama cloud models in local
+* **Ollama:** install/start [Ollama](https://ollama.com), pull a completion-capable
+  model (for example `ollama pull qwen3:8b`), select Ollama in Settings and load available
+  models. New research runs use schema-constrained JSON tool actions, not native
+  tool calling. The app verifies completion support and rejects Ollama cloud models in local
   mode. Older Ollama versions without model capability metadata need upgrading.
 * **Remote:** temporarily disabled. The adapter and configuration are retained,
   but selecting a remote default, creating remote chats, discovering remote
@@ -192,7 +201,6 @@ saving overrides, configure `.env`:
 REMOTE_AUTH=azure_cli
 REMOTE_BASE_URL=https://YOUR-RESOURCE.services.ai.azure.com/openai/v1
 REMOTE_MODELS=YOUR-DEPLOYMENT-NAME
-REMOTE_API_KEY=
 ```
 
 Azure OpenAI resource hosts ending in `.openai.azure.com` are also supported.
@@ -351,13 +359,27 @@ marked failed. The most recently updated conversation reopens on page reload.
 
 Messages and reports are stored in SQLite at
 `%LOCALAPPDATA%\FinanceAgent\history.sqlite3` on Windows. Override with
-`HISTORY_DB_PATH` if needed. This file can contain financial data and is **not
-encrypted by this app**; protect it with your OS account permissions/disk
-encryption and do not share it. App configuration/API credentials, broker access
+`HISTORY_DB_PATH` if needed. Sensitive fields are encrypted with **AES-256-GCM**:
+questions, titles/model selections, reports/evidence, errors, preferences and
+execution checkpoints. Each database has its own encryption key in the approved
+OS credential store. IDs, timestamps, status, schema and context boundaries
+remain visible; this is not whole-database encryption. Protect the OS account,
+disk and backups. An existing database's missing key is an error, never a reason
+to generate a replacement or discard history. Keep its OS-protected key available
+when backing up/restoring history; copying the database alone is not sufficient.
+App API credentials, broker access
 tokens and raw model reasoning traces are not included in stored records.
 Do not paste credentials into chat messages. Deletion removes the conversation and its
 turns locally with SQLite secure deletion; remote providers may retain data under
 their own policies. Run only one server process against a history database.
+
+**Clear context** excludes all earlier messages and portfolio snapshots from
+future model requests in that chat, while preserving visible history, reports
+and execution records. Checkpoints from before the boundary cannot resume.
+Normal replay behavior is unchanged until you explicitly clear context; turning
+off **Use portfolio** only prevents a fresh fetch. The authenticated endpoint is
+`POST /api/conversations/{conversation_id}/context/clear`; active research returns
+HTTP 409. This is a context reset, not physical deletion or a backup purge.
 
 ### Resumable web executions
 
@@ -373,9 +395,11 @@ are not checkpointed; model-facing assistant text and financial evidence can be.
 
 One **Execution State Manager** owns status transitions, checkpoint persistence
 and recovery, immutable harness plan versions, and individual execution records.
-The initial plan has research and report stages; switching to JSON tool actions
-or the final report-only iteration appends a new version rather than rewriting
-the old one. These are harness plans, not model-generated reasoning.
+The initial plan has research and report stages and uses JSON tool actions.
+The final report-only iteration appends a new version rather than rewriting
+the old one. Resuming an older native-tool checkpoint preserves its protocol;
+switching that run to JSON also appends a version. These are harness plans,
+not model-generated reasoning.
 Model requests and tool calls are separate records grouped by iteration
 (portfolio preparation uses iteration 0), with attempt numbers, plan references,
 timestamps, status, results and sanitized errors. Context-size retries create
@@ -496,15 +520,18 @@ wrong report shape; field-level feedback is now supplied for correction. If a
 small local model still cannot repair its output, try a stronger tool-calling
 model. The harness does not suppress dependency warnings or weaken validation.
 
-If a model advertises tools but returns prose without native tool calls, the
-agent switches on the next step to Ollama schema-constrained JSON actions.
+New research runs start with Ollama schema-constrained JSON actions, avoiding
+an initial native-tool attempt even when a model advertises tools. Native
+tool-calling capability is not required for new runs. Resumed runs preserve
+their checkpointed protocol; an older native run that returns prose without
+tool calls still switches to JSON actions on the next step.
 This changes only the action transport: arguments, consent, market-tool attempts,
 report schema, and current evidence citations are still validated by the same
 dispatcher. Prose is not parsed as executable instructions or accepted as a
 research report. In JSON mode, tool schemas are supplied in the system prompt and
 tool results are explicitly marked untrusted observations; context estimation
 uses the converted messages rather than assuming native-tool message overhead.
-The Activity log announces the switch, and successful results record
+For older native runs, the Activity log announces the switch. Successful results record
 `tool_protocol` (`native` or `json`). Invalid JSON action envelopes get one repair
 attempt, then fail explicitly instead of repeating eight identical prompts.
 The final model step advertises only `submit_report` if market research has

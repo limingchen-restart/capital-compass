@@ -3,16 +3,15 @@ import sqlite3
 from threading import RLock
 from urllib.parse import urlparse
 
-import keyring
 from keyring.errors import KeyringError
 from pydantic import SecretStr, ValidationError
 
-from capital_compass.config import Settings
+from capital_compass.config import SECRET_FIELDS, Settings
 from capital_compass.history import History
 from capital_compass.providers import require_local_provider, validate_provider_url
 from capital_compass.schemas import AppSettingsUpdate, ConnectionOptions, ModelPreference
-
-SECRET_FIELDS = ("remote_api_key", "plaid_secret", "tavily_api_key")
+from capital_compass.secure_storage import StorageProtectionError
+from capital_compass.secure_storage import credentials as keyring
 
 
 class SavedSettings(ConnectionOptions):
@@ -119,7 +118,7 @@ class SettingsStore:
                         provider=update.provider, model=update.model, metadata=update.metadata
                     )
                 )
-            except sqlite3.Error:
+            except (sqlite3.Error, StorageProtectionError):
                 try:
                     if previous is None:
                         keyring.delete_password(self.service, self.username)

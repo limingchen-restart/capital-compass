@@ -3,12 +3,12 @@ from datetime import UTC, datetime
 from threading import RLock
 
 import httpx
-import keyring
 from keyring.errors import KeyringError
 from pydantic import SecretStr, ValidationError
 
 from capital_compass.config import Settings
 from capital_compass.schemas import StrictModel
+from capital_compass.secure_storage import credentials as keyring
 
 
 class SavedBroker(StrictModel):
@@ -82,7 +82,7 @@ class Broker:
             raise ValueError(
                 "Broker connection is not configured. Set PLAID_CLIENT_ID and PLAID_SECRET "
                 "in Settings > Brokers using your Plaid dashboard credentials and save, "
-                "or configure .env and restart the server."
+                "or provide them through process environment variables for this session."
             )
         with httpx.Client(timeout=45) as client:
             response = client.post(

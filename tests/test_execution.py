@@ -68,7 +68,7 @@ def fake_provider(monkeypatch, responses, seen=None):
         def __init__(self, config, kind):
             self.config = config
 
-        def validate_model(self, model, control=None):
+        def validate_model(self, model, control=None, *, structured_tools=False):
             if control is not None:
                 control.check()
 
@@ -315,10 +315,11 @@ def test_stopped_completed_and_budget_exhausted_cannot_resume(monkeypatch, tmp_p
         # The dispatched final model step consumes the rest of the original budget.
         with sqlite3.connect(config.history_db_path) as db:
             row = db.execute("SELECT state_json FROM executions WHERE turn_id=?", (tid,)).fetchone()
-            payload = json.loads(row[0])
+            payload = json.loads(store.decode(row[0], f"executions:{tid}:state"))
             payload["steps_used"] = 2
             db.execute(
-                "UPDATE executions SET state_json=? WHERE turn_id=?", (json.dumps(payload), tid)
+                "UPDATE executions SET state_json=? WHERE turn_id=?",
+                (store.encode(json.dumps(payload), f"executions:{tid}:state"), tid),
             )
         store.finish(tid, error="No remaining steps")
     assert not store.execution(cid, tid)["can_resume"]
@@ -389,7 +390,6 @@ def test_json_protocol_and_its_repair_counter_survive_resume(monkeypatch, tmp_pa
     fake_provider(
         monkeypatch,
         iter([
-            {"content": "Native prose"},
             agent.ToolProtocolError("Return JSON actions"),
             timeout(),
         ]),
@@ -402,7 +402,7 @@ def test_json_protocol_and_its_repair_counter_survive_resume(monkeypatch, tmp_pa
     state = saved[-1]
     assert state.structured_tools
     assert state.protocol_errors == 1
-    assert state.steps_used == 3
+    assert state.steps_used == 2
     fake_provider(monkeypatch, iter([agent.ToolProtocolError("Still invalid")]), seen)
     resumed = []
     with pytest.raises(ValueError, match="could not produce tool actions"):
@@ -460,10 +460,10 @@ def test_resume_is_serialized_and_stop_remains_durable_after_worker_error(monkey
             def __init__(self, config, kind):
                 pass
 
-            def validate_model(self, model, control=None):
+            def validate_model(self, model, control=None, *, structured_tools=False):
                 pass
 
-            def complete(self, model, messages, tools, control=None):
+            def complete(self, model, messages, tools, control=None, *, structured_tools=False):
                 entered.set()
                 assert release.wait(5)
                 raise timeout()
@@ -551,10 +551,13 @@ def test_incompatible_checkpoint_version_fails_without_exposing_private_payload(
     store.finish(tid, error="Interrupted")
     with sqlite3.connect(config.history_db_path) as db:
         row = db.execute("SELECT state_json FROM executions WHERE turn_id=?", (tid,)).fetchone()
-        payload = json.loads(row[0])
+        payload = json.loads(store.decode(row[0], f"executions:{tid}:state"))
         payload["version"] = 999
         payload["private"] = "private financial payload"
-        db.execute("UPDATE executions SET state_json=? WHERE turn_id=?", (json.dumps(payload), tid))
+        db.execute(
+            "UPDATE executions SET state_json=? WHERE turn_id=?",
+            (store.encode(json.dumps(payload), f"executions:{tid}:state"), tid),
+        )
     with pytest.raises(ValueError, match="invalid or incompatible") as error:
         store.resume_execution(cid, tid)
     assert "private" not in str(error.value)
@@ -582,8 +585,15 @@ def test_plan_versions_and_model_tool_records_follow_actual_dispatch(monkeypatch
         action("submit_report", report(("s2_1",))),
     ]))
     monkeypatch.setattr(agent.tools, "quote", lambda symbol: {"symbol": symbol, "close": 100})
-    result = agent.Agent(settings(tmp_path, steps=3)).run(
-        body(), checkpoint=lambda state: saved.append(state.model_copy(deep=True))
+    config = settings(tmp_path, steps=3)
+    legacy = ExecutionState(
+        request=body(),
+        config=ExecutionConfig(**{
+            field: getattr(config, field) for field in ExecutionConfig.model_fields
+        }),
+    )
+    result = agent.Agent(config).run(
+        body(), resume=legacy, checkpoint=lambda state: saved.append(state.model_copy(deep=True))
     )
     state = saved[-1]
     assert state.status == "completed"
@@ -708,7 +718,7 @@ def test_legacy_checkpoint_adoption_is_stable_and_does_not_invent_steps(tmp_path
     with store._db() as db:
         db.execute(
             "INSERT INTO executions VALUES(?,?,?)",
-            (tid, json.dumps(payload), state.updated_at),
+            (tid, store.encode(json.dumps(payload), f"executions:{tid}:state"), state.updated_at),
         )
     store.finish(tid, error="Interrupted")
     manager = store.executions
@@ -800,7 +810,9 @@ def test_corrupt_pending_checkpoint_is_reported_without_blocking_other_chats(tmp
     with store._db() as db:
         db.execute(
             "UPDATE executions SET state_json=? WHERE turn_id=?",
-            ('{"version":999,"private":"Financial details"}', tid),
+            (store.encode(
+                '{"version":999,"private":"Financial details"}', f"executions:{tid}:state"
+             ), tid),
         )
     restarted = History(store.path)
     assert restarted.create(body())["id"] != cid
@@ -809,7 +821,7 @@ def test_corrupt_pending_checkpoint_is_reported_without_blocking_other_chats(tmp
     with restarted._db() as db:
         row = db.execute("SELECT status,error FROM turns WHERE id=?", (tid,)).fetchone()
         assert row["status"] == "failed"
-        assert "invalid or incompatible" in row["error"]
+        assert "invalid or incompatible" in restarted.decode(row["error"], f"turns:{tid}:error")
     with pytest.raises(ValueError, match="invalid or incompatible"):
         restarted.executions.resume(cid, tid)
     restarted.delete(cid)

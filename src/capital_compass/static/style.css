@@ -20,7 +20,7 @@ button.danger { color: #a63c3c; }
 .brand-mark, .welcome-mark { display: grid; place-items: center; background: #e4f2ee; color: var(--accent); border: 1px solid #cfe7df; font-weight: 700; }
 .brand-mark { width: 36px; height: 36px; border-radius: 10px; font-size: 1.15rem; }
 .brand small { display: block; color: var(--muted); font-size: .7rem; font-weight: 400; letter-spacing: .2px; margin-top: 2px; }
-.toolbar { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
 .toolbar select { width: min(250px, 24vw); margin: 0; border-color: var(--line); font-size: .85rem; background: #f8fafb; }
 .chat-panel { width: min(960px, 100%); margin: 0 auto; padding: 0 28px; min-height: 0; flex: 1; display: flex; flex-direction: column; }
 .chat-heading { display: flex; align-items: center; justify-content: space-between; padding: 22px 0 12px; gap: 12px; }

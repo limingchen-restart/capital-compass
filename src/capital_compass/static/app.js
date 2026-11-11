@@ -57,6 +57,7 @@ function updateWorkspace() {
     : "Default model for your next conversation";
   $("remote-consent-row").hidden = true;
   $("delete-chat").disabled = busy || !conversation;
+  $("clear-context").disabled = busy || !conversation;
   for (const id of ["new-chat", "history-list"]) $(id).disabled = busy || !savedSettings;
   $("submit").disabled = busy || !savedSettings || selection.provider === "remote";
   $("question").disabled = busy || !savedSettings || selection.provider === "remote";
@@ -212,8 +213,8 @@ function renderModelMetadata() {
   ].filter(Boolean);
   const unavailable = metadata.is_cloud
     ? "Cloud models cannot be used for local research."
-    : metadata.capabilities !== null && !metadata.capabilities.includes("tools")
-      ? "This model does not advertise tool support and cannot run research." : "";
+    : metadata.capabilities !== null && !metadata.capabilities.includes("completion")
+      ? "This model does not advertise completion support required for JSON research actions." : "";
   if (unavailable) fields.push(unavailable);
   status("model-capabilities", fields.join(" | "), !!unavailable);
 }
@@ -386,6 +387,7 @@ function executionDetails(element, turn) {
 
 function renderConversation() {
   $("transcript").replaceChildren();
+  $("context-notice").hidden = !conversation?.context_after_turn;
   const turns = conversation?.turns || [];
   $("empty-state").hidden = turns.length > 0;
   for (const turn of turns) {
@@ -668,6 +670,23 @@ $("history-list").onchange = async () => {
   if (!id) { $("history-list").value = conversation?.id || ""; return; }
   try { await openConversation(id); status("status"); }
   catch (error) { status("status", error.message, true); $("history-list").value = conversation?.id || ""; }
+};
+$("clear-context").onclick = async () => {
+  if (busy || !conversation || !confirm(
+    "Exclude all earlier messages and portfolio snapshots from future model context? "
+    + "Saved history and execution records are retained, but older executions cannot resume."
+  )) return;
+  setBusy(true);
+  status("status", "Clearing model context...");
+  try {
+    conversation = await api(
+      `/api/conversations/${encodeURIComponent(conversation.id)}/context/clear`,
+      { method: "POST" },
+    );
+    renderConversation();
+    status("status", "Model context cleared. Saved history is unchanged.");
+  } catch (error) { status("status", error.message, true); }
+  finally { setBusy(false); }
 };
 $("delete-chat").onclick = async () => {
   if (!conversation || !confirm("Delete this conversation and all of its saved messages?")) return;

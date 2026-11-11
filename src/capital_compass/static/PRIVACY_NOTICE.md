@@ -44,17 +44,32 @@ not implemented in this release.
   can therefore retain financial data even without a completed report. These
   checkpoints support explicit resume and are deleted with their conversation.
   Separate provider reasoning fields and API/broker credentials are not checkpointed.
-* The history database is not encrypted by the app. There is no automatic
-  expiration of chats. Protect it with OS permissions, disk encryption and
-  appropriate backup controls.
+* Sensitive history fields use authenticated AES-256-GCM encryption with a
+  per-database key in approved OS credential storage. IDs, timestamps, status,
+  table structure and the context boundary remain visible; this is field-level
+  encryption, not whole-file encryption. There is no automatic chat expiration.
+  Protect the OS account, disk and backups. Losing the encryption key makes
+  history unreadable; the app never silently creates a replacement for an
+  existing encrypted database. Older plaintext databases are rejected without
+  migration or deletion; use a new `HISTORY_DB_PATH`.
 * A portfolio snapshot used for research can be saved inside a report's evidence.
   Viewing holdings alone does not create a separate app holdings cache.
-* Saved connection settings, API keys and broker tokens/labels use the selected
-  OS credential backend through `keyring`. Backend protection depends on your
-  operating system and configuration. `SecretStr` masking is not encryption.
-* Optional `.env` configuration is plaintext. Saving or clearing a key in
+* Saved connection settings, API keys, broker tokens/labels and history encryption
+  keys require a directly selected Windows Credential Manager, macOS Keychain,
+  Secret Service or KWallet backend. Plaintext, fallback and chained keyring
+  backends are rejected. This does not protect against a compromised running
+  OS account. `SecretStr` masking is not encryption.
+* Optional `.env` configuration is plaintext and must contain only non-secret
+  settings; nonempty API/broker secrets in it are rejected. Use Settings for
+  OS-backed persistence, or process environment variables for session-only use.
+  Saving or clearing a key in
   Settings does not remove separate copies in `.env`, environment variables,
   backups or another provider's storage.
+* **Clear context** keeps visible chat history and execution records, but excludes
+  all earlier turns from subsequent research and disables resuming those runs.
+  It does not erase stored snapshots or backups. Turning off **Use portfolio**
+  only disables a new fetch; use Clear context or New chat to leave prior
+  portfolio context behind, and Delete chat to remove the saved conversation.
 * The browser keeps the local session token in JavaScript memory and temporarily
   stores a Plaid Link token in sessionStorage for OAuth resumption. The Link
   token is removed on successful login or exit callbacks.

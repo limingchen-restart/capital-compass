@@ -300,10 +300,10 @@ def test_agent_replays_history_but_keeps_past_citations_separate(monkeypatch):
         def __init__(self, *args):
             pass
 
-        def validate_model(self, model):
+        def validate_model(self, model, *, structured_tools=False):
             pass
 
-        def complete(self, model, messages, tools):
+        def complete(self, model, messages, tools, *, structured_tools=False):
             seen.append(list(messages))
             return next(replies)
 
@@ -336,10 +336,10 @@ def test_history_context_budget_omissions_are_explicit(monkeypatch):
         def __init__(self, *args):
             pass
 
-        def validate_model(self, model):
+        def validate_model(self, model, *, structured_tools=False):
             pass
 
-        def complete(self, model, messages, tools):
+        def complete(self, model, messages, tools, *, structured_tools=False):
             seen.extend(messages)
             raise ValueError("stop after inspecting context")
 

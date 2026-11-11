@@ -9,6 +9,7 @@ from threading import RLock
 from capital_compass.execution import ExecutionState
 from capital_compass.execution_manager import ExecutionConflict, ExecutionStateManager
 from capital_compass.schemas import ModelPreference, ResearchRequest
+from capital_compass.secure_storage import HistoryCipher, StorageProtectionError
 
 __all__ = ["ConversationNotFound", "ExecutionConflict", "History"]
 
@@ -21,6 +22,7 @@ class History:
         self.path = path
         self.lock = RLock()
         self.initialized = False
+        self.cipher: HistoryCipher | None = None
         self.executions = ExecutionStateManager(self)
 
     @contextmanager
@@ -36,10 +38,13 @@ class History:
                 db.execute("PRAGMA secure_delete = ON")
                 if not self.initialized:
                     with db:
+                        db.execute("BEGIN IMMEDIATE")
+                        self.cipher = HistoryCipher.open(db)
                         db.execute("""CREATE TABLE IF NOT EXISTS conversations (
                             id TEXT PRIMARY KEY, title TEXT NOT NULL,
                             provider TEXT NOT NULL, model TEXT NOT NULL,
-                            created_at TEXT NOT NULL, updated_at TEXT NOT NULL)""")
+                            created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                            context_after_turn INTEGER NOT NULL DEFAULT 0)""")
                         db.execute("""CREATE TABLE IF NOT EXISTS turns (
                             id INTEGER PRIMARY KEY AUTOINCREMENT,
                             conversation_id TEXT NOT NULL REFERENCES conversations(id)
@@ -51,8 +56,26 @@ class History:
                             key TEXT PRIMARY KEY, value TEXT NOT NULL)""")
                         self.executions.initialize(db)
                     self.initialized = True
+                elif self.cipher is not None:
+                    self.cipher.check_database(db)
                 with db:
                     yield db
+
+    def encode(self, value: str, scope: str) -> str:
+        if self.cipher is None:
+            raise StorageProtectionError("Encrypted history is not initialized.")
+        return self.cipher.encrypt(value, scope)
+
+    def decode(self, value: str, scope: str) -> str:
+        if self.cipher is None:
+            raise StorageProtectionError("Encrypted history is not initialized.")
+        return self.cipher.decrypt(value, scope)
+
+    def _conversation(self, row) -> dict:
+        result = dict(row)
+        for field in ("title", "provider", "model"):
+            result[field] = self.decode(row[field], f"conversations:{row['id']}:{field}")
+        return result
 
     def create(self, request: ResearchRequest) -> dict:
         now = datetime.now(UTC).isoformat()
@@ -63,18 +86,27 @@ class History:
             "model": request.model,
             "created_at": now,
             "updated_at": now,
+            "context_after_turn": 0,
         }
         with self._db() as db:
+            stored = {
+                **conversation,
+                **{
+                    field: self.encode(conversation[field], f"conversations:{conversation['id']}:{field}")
+                    for field in ("title", "provider", "model")
+                },
+            }
             db.execute(
-                "INSERT INTO conversations VALUES (:id,:title,:provider,:model,:created_at,:updated_at)",
-                conversation,
+                "INSERT INTO conversations VALUES "
+                "(:id,:title,:provider,:model,:created_at,:updated_at,:context_after_turn)",
+                stored,
             )
         return conversation
 
     def list(self) -> list[dict]:
         with self._db() as db:
             return [
-                dict(row)
+                self._conversation(row)
                 for row in db.execute(
                     "SELECT * FROM conversations ORDER BY updated_at DESC, rowid DESC"
                 )
@@ -87,7 +119,7 @@ class History:
             ).fetchone()
             if row is None:
                 raise ConversationNotFound("Conversation not found.")
-            result = dict(row)
+            result = self._conversation(row)
             result["turns"] = []
             for turn in db.execute(
                 "SELECT * FROM turns WHERE conversation_id=? ORDER BY id", (conversation_id,)
@@ -96,11 +128,18 @@ class History:
                     {
                         "id": turn["id"],
                         "status": turn["status"],
-                        "error": turn["error"],
+                        "error": self.decode(turn["error"], f"turns:{turn['id']}:error")
+                        if turn["error"] is not None else None,
                         "created_at": turn["created_at"],
-                        "request": json.loads(turn["request_json"]),
-                        "result": json.loads(turn["result_json"]) if turn["result_json"] else None,
-                        "execution": self.executions.summary_db(db, turn["id"], turn["status"]),
+                        "request": json.loads(self.decode(
+                            turn["request_json"], f"turns:{turn['id']}:request"
+                        )),
+                        "result": json.loads(self.decode(
+                            turn["result_json"], f"turns:{turn['id']}:result"
+                        )) if turn["result_json"] is not None else None,
+                        "execution": self.executions.summary_db(
+                            db, turn["id"], turn["status"], row["context_after_turn"]
+                        ),
                     }
                 )
             return result
@@ -122,11 +161,16 @@ class History:
         with self._db() as db:
             cursor = db.execute(
                 "INSERT INTO turns(conversation_id,request_json,status,created_at) VALUES(?,?,'pending',?)",
-                (conversation_id, request.model_dump_json(), now),
+                (conversation_id, "", now),
             )
             db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now, conversation_id))
             if cursor.lastrowid is None:
                 raise sqlite3.DatabaseError("Could not identify the saved message.")
+            db.execute(
+                "UPDATE turns SET request_json=? WHERE id=?",
+                (self.encode(request.model_dump_json(), f"turns:{cursor.lastrowid}:request"),
+                 cursor.lastrowid),
+            )
             return cursor.lastrowid
 
     def finish(
@@ -144,20 +188,35 @@ class History:
             if db.execute("DELETE FROM conversations WHERE id=?", (conversation_id,)).rowcount == 0:
                 raise ConversationNotFound("Conversation not found.")
 
+    def clear_context(self, conversation_id: str):
+        with self._db() as db:
+            if db.execute(
+                "UPDATE conversations SET context_after_turn=("
+                "SELECT COALESCE(MAX(id),0) FROM turns WHERE conversation_id=?),updated_at=? "
+                "WHERE id=?",
+                (conversation_id, datetime.now(UTC).isoformat(), conversation_id),
+            ).rowcount == 0:
+                raise ConversationNotFound("Conversation not found.")
+
     def model_preference(self) -> ModelPreference:
         with self._db() as db:
             row = db.execute("SELECT value FROM preferences WHERE key='model'").fetchone()
             if row:
-                return ModelPreference.model_validate_json(row["value"])
+                return ModelPreference.model_validate_json(
+                    self.decode(row["value"], "preferences:model")
+                )
             last = db.execute(
-                "SELECT provider,model FROM conversations ORDER BY updated_at DESC,rowid DESC LIMIT 1"
+                "SELECT * FROM conversations ORDER BY updated_at DESC,rowid DESC LIMIT 1"
             ).fetchone()
-            return ModelPreference(**dict(last)) if last else ModelPreference()
+            return ModelPreference(
+                provider=self.decode(last["provider"], f"conversations:{last['id']}:provider"),
+                model=self.decode(last["model"], f"conversations:{last['id']}:model"),
+            ) if last else ModelPreference()
 
     def save_model_preference(self, preference: ModelPreference):
         with self._db() as db:
             db.execute(
                 "INSERT INTO preferences(key,value) VALUES('model',?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                (preference.model_dump_json(),),
+                (self.encode(preference.model_dump_json(), "preferences:model"),),
             )

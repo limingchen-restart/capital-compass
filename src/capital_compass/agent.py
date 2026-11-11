@@ -126,6 +126,7 @@ class Agent:
         validate_provider_url(settings.ollama_base_url, "ollama")
         state = resume.model_copy(deep=True) if resume is not None else ExecutionState(
             request=request,
+            structured_tools=True,
             config=ExecutionConfig(
                 **{field: getattr(settings, field) for field in ExecutionConfig.model_fields}
             ),
@@ -146,11 +147,13 @@ class Agent:
         if state.result is not None:
             return state.result
         provider = Provider(settings, request.provider)
-        notify("preparing", "Checking the model connection and tool support.")
+        notify("preparing", "Checking the model connection and capabilities.")
         if control is None:
-            provider.validate_model(request.model)
+            provider.validate_model(request.model, structured_tools=state.structured_tools)
         else:
-            provider.validate_model(request.model, control=control)
+            provider.validate_model(
+                request.model, control=control, structured_tools=state.structured_tools
+            )
         available = [
             definition(
                 "yahoo_quote",
@@ -361,9 +364,9 @@ class Agent:
                 if protocol_errors >= 2 or step == settings.max_agent_steps - 1:
                     persist("exhausted")
                     raise ValueError(
-                        "Model could not produce tool actions using the JSON fallback. "
-                        "Research was not completed; native responses contained no tool calls "
-                        "and JSON action responses were invalid. Check the model template "
+                        "Model could not produce tool actions using JSON mode. "
+                        "Research was not completed; JSON action responses were invalid. "
+                        "Check the model template "
                         "and Ollama version, or select another model."
                     ) from exc
                 notify("retry", "Invalid JSON tool actions; requesting one protocol repair.")
@@ -379,7 +382,7 @@ class Agent:
                 if structured_tools:
                     persist("exhausted")
                     raise ValueError(
-                        "Model returned no tool actions even with the JSON fallback. "
+                        "Model returned no tool actions in JSON mode. "
                         "Research was not completed. Check the model template and Ollama version."
                     )
                 structured_tools = True
