@@ -3,9 +3,9 @@ from html.parser import HTMLParser
 import httpx
 from fastapi.testclient import TestClient
 
-from capital_compass import web
-from capital_compass.config import Settings
-from capital_compass.web import create_app
+from capital_compass.api import web
+from capital_compass.api.web import create_app
+from capital_compass.configuration.config import Settings
 
 
 def client():
@@ -57,6 +57,50 @@ def test_send_button_is_icon_only_and_accessibly_labeled(tmp_path):
         assert markup.button["aria-busy"] == "false"
         assert markup.icon["aria-hidden"] == "true"
         assert not markup.text
+
+
+def test_chat_navigation_and_permissions_are_accessible():
+    class WorkspaceMarkup(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.stack = []
+            self.nodes = {}
+
+        def handle_starttag(self, tag, attrs):
+            attributes = dict(attrs)
+            identifier = attributes.get("id")
+            if identifier:
+                assert identifier not in self.nodes
+                self.nodes[identifier] = (tag, attributes, [item[1].get("id") for item in self.stack])
+            if tag not in {"meta", "link", "input", "br", "hr"}:
+                self.stack.append((tag, attributes))
+
+        def handle_endtag(self, tag):
+            while self.stack:
+                if self.stack.pop()[0] == tag:
+                    break
+
+    with client() as c:
+        markup = WorkspaceMarkup()
+        markup.feed(c.get("/").text)
+        nodes = markup.nodes
+        assert nodes["workspace-sidebar"][0] == "aside"
+        assert nodes["history-list"][0] == "nav"
+        assert nodes["history-list"][1]["aria-label"] == "Conversation history"
+        assert nodes["history-search"][1]["type"] == "search"
+        for identifier in ("new-chat", "history-search", "history-list", "open-settings", "open-finance"):
+            assert "workspace-sidebar" in nodes[identifier][2]
+        assert nodes["sidebar-toggle"][1]["aria-controls"] == "workspace-sidebar"
+        assert nodes["sidebar-toggle"][1]["aria-expanded"] == "true"
+        assert nodes["sidebar-backdrop"][1]["aria-label"] == "Close navigation"
+        assert "research" in nodes["active-model"][2]
+        assert nodes["context-tools"][0] == "details"
+        assert "open" not in nodes["context-tools"][1]
+        for identifier in ("include", "include-finance", "search-consent", "compact-context"):
+            assert "context-tools" in nodes[identifier][2]
+            assert nodes[identifier][1]["type"] == "checkbox"
+            assert "checked" not in nodes[identifier][1]
+        assert nodes["delete-chat"][1]["aria-label"] == "Delete chat"
 
 
 def test_activity_log_starts_collapsed_with_live_summary():

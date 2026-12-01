@@ -4,10 +4,10 @@ from copy import deepcopy
 import httpx
 import pytest
 
-from capital_compass import brokers, providers
-from capital_compass.agent import definition
-from capital_compass.config import Settings
-from capital_compass.schemas import QuoteArgs, Report
+from capital_compass.configuration.config import Settings
+from capital_compass.core.schemas import QuoteArgs, Report
+from capital_compass.integrations import brokers, providers
+from capital_compass.runtime.tool_executor import definition
 
 
 def test_broker_exchange_and_normalization(monkeypatch):

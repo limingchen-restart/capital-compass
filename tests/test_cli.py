@@ -36,7 +36,7 @@ def test_serve_selects_loop_without_changing_host_or_port(monkeypatch, platform,
 
 def test_uvicorn_resolves_selector_factory():
     config = uvicorn.Config(
-        "capital_compass.web:create_app", loop="capital_compass.cli:selector_loop_factory"
+        "capital_compass.api.web:create_app", loop="capital_compass.cli:selector_loop_factory"
     )
     factory = config.get_loop_factory()
     assert factory is not None

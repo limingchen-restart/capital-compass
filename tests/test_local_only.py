@@ -4,11 +4,13 @@ import pytest
 from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
-from capital_compass import cli, settings_store, web
-from capital_compass.config import Settings
-from capital_compass.history import History
-from capital_compass.schemas import ModelPreference, ResearchRequest
-from capital_compass.settings_store import SavedSettings, SettingsStore
+from capital_compass import cli
+from capital_compass.api import web
+from capital_compass.configuration import settings_store
+from capital_compass.configuration.config import Settings
+from capital_compass.configuration.settings_store import SavedSettings, SettingsStore
+from capital_compass.core.schemas import ModelPreference, ResearchRequest
+from capital_compass.data.history import History
 
 
 @pytest.mark.parametrize(

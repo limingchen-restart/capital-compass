@@ -6,32 +6,43 @@
   <title>CapitalCompass</title>
   <link rel="stylesheet" href="/static/style.css">
   <script defer src="/static/app.js"></script>
+  <script defer src="/static/finance.js"></script>
 </head>
 <body>
-<div class="workspace">
-  <header class="topbar">
+<div id="workspace" class="workspace">
+  <aside id="workspace-sidebar" class="workspace-sidebar" aria-label="Workspace navigation">
     <a class="brand" href="/" aria-label="CapitalCompass home"><span class="brand-mark">C</span><span>CapitalCompass<small>Research workspace</small></span></a>
-    <nav class="toolbar" aria-label="Workspace controls">
-      <label class="sr-only" for="history-list">Conversation history</label>
-      <select id="history-list" title="Conversation history"><option value="">History</option></select>
-      <button id="new-chat" class="secondary" type="button">+ New chat</button>
-      <button id="clear-context" class="quiet" type="button" disabled title="Exclude earlier messages from future model context; keep saved history">Clear context</button>
-      <button id="delete-chat" class="quiet" type="button" disabled title="Delete current conversation">Delete chat</button>
-      <button id="open-settings" class="secondary" type="button">Settings</button>
-    </nav>
+    <button id="new-chat" class="new-chat" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>New chat</button>
+    <label class="sr-only" for="history-search">Search conversations</label>
+    <input id="history-search" class="history-search" type="search" placeholder="Search chats" autocomplete="off">
+    <div class="history-heading">Recent chats</div>
+    <nav id="history-list" class="history-list" aria-label="Conversation history"><p class="history-empty">Your conversations will appear here.</p></nav>
+    <div class="sidebar-footer">
+      <button id="open-finance" class="sidebar-action" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19h16M6 15V9m6 6V5m6 10v-4"/></svg>Financial workspace</button>
+      <button id="open-settings" class="sidebar-action" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="2"/><circle cx="15" cy="17" r="2"/></svg>Settings</button>
+      <p class="local-note"><span aria-hidden="true"></span>Local-first. No trades executed.</p>
+    </div>
+  </aside>
+  <button id="sidebar-backdrop" class="sidebar-backdrop" type="button" aria-label="Close navigation" hidden></button>
+  <main id="chat-panel" class="chat-panel">
+    <header class="chat-heading">
+      <div class="chat-heading-title"><button id="sidebar-toggle" class="icon-button" type="button" aria-label="Toggle navigation" aria-controls="workspace-sidebar" aria-expanded="true" title="Toggle navigation"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg></button><h1 id="chat-title">New conversation</h1><span class="workspace-badge">Research only</span></div>
+      <nav class="chat-toolbar" aria-label="Conversation controls">
+        <button id="clear-context" class="quiet" type="button" disabled title="Exclude earlier messages from future model context; keep saved history">Clear context</button>
+        <button id="delete-chat" class="icon-button danger" type="button" disabled aria-label="Delete chat" title="Delete current conversation"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5m4-5v5"/></svg></button>
+      </nav>
   </header>
-  <main class="chat-panel">
-    <div class="chat-heading"><span class="eyebrow">YOUR RESEARCH ASSISTANT</span><button id="active-model" class="model-chip" type="button">Choose a model</button></div>
     <p id="context-notice" class="hint" hidden>Earlier messages remain saved but are excluded from model context. Older executions cannot resume.</p>
     <div id="chat-scroll" class="chat-scroll">
       <section id="empty-state" class="empty-state">
         <div class="welcome-mark" aria-hidden="true">C</div>
-        <h1>A clearer view of your investments.</h1>
-        <p>Ask a question, compare investments, or give your agent a research task.</p>
+        <h2>How can I help?</h2>
+        <p>Ask about investments, compare options, or work through a financial decision.</p>
         <div class="starters">
-          <button type="button" data-prompt="Compare VTI and BND for a five-year horizon. Explain trade-offs and assumptions."><strong>Compare investments</strong><span>Understand the trade-offs between funds</span></button>
-          <button type="button" data-prompt="Review my portfolio for concentration and diversification risks."><strong>Review my portfolio</strong><span>Explore allocation and concentration risks</span></button>
-          <button type="button" data-prompt="Explain how interest-rate changes can affect bond funds."><strong>Explore a topic</strong><span>Turn a financial question into clear research</span></button>
+          <button type="button" data-prompt="Compare VTI and BND for a five-year horizon. Explain trade-offs and assumptions."><strong>Compare investments <span aria-hidden="true">&nearr;</span></strong><span>Understand the trade-offs between funds</span></button>
+          <button type="button" data-prompt="Review my portfolio for concentration and diversification risks."><strong>Review my portfolio <span aria-hidden="true">&nearr;</span></strong><span>Explore allocation and concentration risks</span></button>
+          <button type="button" data-prompt="Explain how interest-rate changes can affect bond funds."><strong>Explore a topic <span aria-hidden="true">&nearr;</span></strong><span>Make sense of financial concepts</span></button>
+          <button type="button" data-prompt="Help me work through a savings goal. Ask for the information you need before making assumptions."><strong>Plan a goal <span aria-hidden="true">&nearr;</span></strong><span>Work through the numbers and next steps</span></button>
         </div>
       </section>
       <div id="transcript" role="log" aria-label="Conversation messages" aria-live="polite"></div>
@@ -46,16 +57,25 @@
       <p id="status" class="status" role="status" aria-live="polite"></p>
       <form id="research" class="composer">
         <label class="sr-only" for="question">Message or research task</label>
-        <textarea id="question" rows="3" maxlength="6000" required placeholder="Ask a question or describe a research task..."></textarea>
+        <textarea id="question" rows="2" maxlength="6000" required placeholder="Ask a question or describe a research task..."></textarea>
         <div class="composer-actions">
-          <div class="tools">
-            <label class="tool-check"><input id="include" type="checkbox"> Use portfolio</label>
-            <label class="tool-check"><input id="search-consent" type="checkbox"> Web search</label>
-            <label class="tool-check" title="Shorten history and large evidence only for this message; saved data is unchanged"><input id="compact-context" type="checkbox"> Compact context</label>
+          <details id="context-tools" class="context-tools">
+            <summary id="permissions-label" title="Choose data and tools allowed for this message">Context &amp; permissions</summary>
+            <div class="tools">
+              <p class="hint">Protected tools ask for approval when requested. Optionally preapprove sources below for this whole message. Earlier messages may still contain financial data.</p>
+              <label class="tool-check"><input id="include" type="checkbox"> Use portfolio</label>
+              <label class="tool-check" title="Allow this turn to retrieve your confirmed manual financial records"><input id="include-finance" type="checkbox"> Manual financial data</label>
+              <label class="tool-check"><input id="search-consent" type="checkbox"> Web search</label>
+              <label class="tool-check" title="Shorten history and large evidence only for this message; saved data is unchanged"><input id="compact-context" type="checkbox"> Compact context</label>
+              <p class="hint">Use portfolio preapproves linked broker holdings. Manual financial data preapproves saved profile, goals, manual holdings and journal reads. Web search preapproves Tavily queries. Leave unchecked to approve or deny each requested call. Goals cannot be fetched from a broker.</p>
+            </div>
+          </details>
+          <div class="composer-send">
+            <button id="active-model" class="model-chip" type="button">Choose a model</button>
+            <button id="submit" class="send-button" type="submit" aria-label="Send message" title="Send message" aria-busy="false">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 19V5m-6 6 6-6 6 6"/></svg>
+            </button>
           </div>
-          <button id="submit" class="send-button" type="submit" aria-label="Send message" title="Send message" aria-busy="false">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 19V5m-6 6 6-6 6 6"/></svg>
-          </button>
         </div>
         <label id="remote-consent-row" class="consent" hidden><input id="remote-consent" type="checkbox"> Allow this conversation and any included financial information to be sent to the configured remote model.</label>
       </form>
@@ -63,6 +83,55 @@
     </div>
   </main>
 </div>
+<dialog id="finance-dialog" aria-labelledby="finance-title">
+  <header class="dialog-header"><div><h2 id="finance-title">Financial workspace</h2><p>Manual records, portfolio, watchlist and decision journal</p></div><button id="close-finance" type="button" class="quiet">Close</button></header>
+  <p class="hint">Records stay encrypted locally. The agent can read them only when you enable Manual financial data for a turn. Broker holdings remain separate; do not double-count overlapping accounts. No trades are executed.</p>
+  <p id="finance-status" class="status" role="status" aria-live="polite"></p>
+  <details open>
+    <summary>Financial profile and records</summary>
+    <p class="hint">Edit the dated JSON snapshot. Use numeric strings for money. Open lots describe remaining holdings, not original purchases. Transactions are a separate journal and never automatically alter lots. Cash must not also be duplicated under assets.</p>
+    <button id="finance-reload" type="button" class="secondary">Reload records</button>
+    <button id="finance-schema" type="button" class="secondary">View record schema</button>
+    <label>Financial snapshot (JSON)<textarea id="finance-records" rows="15" spellcheck="false" maxlength="2000000"></textarea></label>
+    <label class="check"><input id="finance-confirm" type="checkbox"> I verified these records, balances, remaining lots and effective dates.</label>
+    <button id="finance-save" type="button" class="primary">Save confirmed snapshot</button>
+    <details><summary>Import open lots from CSV</summary>
+      <p class="hint">Create account records first. Import replaces all manual lots atomically, keeping other records. Required headers: id,account_id,symbol,acquisition_date,quantity,cost_per_share. Blank cost basis remains unknown.</p>
+      <label>CSV file<input id="finance-csv" type="file" accept=".csv,text/csv"></label>
+      <label>Snapshot date<input id="finance-import-date" type="date"></label>
+      <label class="check"><input id="finance-import-confirm" type="checkbox"> I verified the CSV and authorize replacement of all manual open lots.</label>
+      <button id="finance-import" type="button" class="secondary">Import confirmed lots</button>
+    </details>
+    <pre id="finance-schema-output" hidden></pre>
+  </details>
+  <details>
+    <summary>Portfolio dashboard</summary>
+    <p class="hint">Uses confirmed manual lots and cash with fresh Yahoo historical closes. Mixed currencies require FX support and are rejected, not silently converted.</p>
+    <button id="finance-analyze" type="button" class="secondary">Refresh portfolio prices and analysis</button>
+    <div id="finance-dashboard"></div>
+  </details>
+  <details>
+    <summary>Watchlist and scheduled monitoring</summary>
+    <p class="hint">Opt-in checks run only while this server is running. Alerts use historical closes, not real-time prices. Earnings dates are estimates. Reports and errors appear in the journal. News alerts identify new links, not verified significance.</p>
+    <label class="check"><input id="finance-monitor-enabled" type="checkbox"> Enable scheduled public-market checks</label>
+    <label>Check interval (minutes, minimum 15)<input id="finance-monitor-interval" type="number" min="15" max="10080" value="1440"></label>
+    <label class="check"><input id="finance-monitor-portfolio" type="checkbox"> Include manual portfolio and financial health reviews</label>
+    <label>Watchlist (JSON array)<textarea id="finance-watchlist" rows="6" spellcheck="false" placeholder='[{"symbol":"NVDA","above":null,"below":null,"earnings":true,"change_percent":5,"news":false}]'></textarea></label>
+    <button id="finance-monitor-save" type="button" class="primary">Save monitoring settings</button>
+    <button id="finance-monitor-run" type="button" class="secondary">Run saved checks now</button>
+  </details>
+  <details>
+    <summary>Decision journal and monitoring reports</summary>
+    <button id="finance-journal-load" type="button" class="secondary">Refresh journal</button>
+    <div id="finance-journal"></div>
+    <details><summary>Record a subsequent decision outcome</summary>
+      <label>Recommendation ID<input id="finance-outcome-id" maxlength="100"></label>
+      <label>Observation date<input id="finance-outcome-date" type="date"></label>
+      <label>Observed outcome<textarea id="finance-outcome-text" rows="3" maxlength="4000"></textarea></label>
+      <button id="finance-outcome-save" type="button" class="secondary">Save outcome without changing original evidence</button>
+    </details>
+  </details>
+</dialog>
 <dialog id="settings-dialog" aria-labelledby="settings-title">
   <header class="dialog-header"><div><h2 id="settings-title">Settings</h2><p>Connections and research preferences</p></div><button id="close-settings" type="button" class="quiet" aria-label="Close settings">Close</button></header>
   <form id="settings-form" novalidate>
@@ -74,7 +143,7 @@
       </nav>
       <div class="settings-content">
         <section data-settings-panel="models">
-          <h3>Model connection</h3><p class="hint">Choose a default for new chats. Existing chats keep their original model.</p>
+          <h3>Model connection</h3><p class="hint">Save a model to use for your next message in this chat or a new chat. Earlier replies keep their original model; resumed executions use their original model.</p>
           <p class="hint">Remote models are temporarily disabled until authentication is resolved. Saved remote settings and chats are preserved.</p>
           <label>Provider<select id="provider"><option value="ollama">Ollama - local</option></select></label>
           <div id="local-fields"><label>Ollama base URL<input id="ollama-url" type="url" required></label><p class="hint">Ollama must be running locally with a completion-capable model. Research starts with JSON tool actions.</p></div>
@@ -86,7 +155,7 @@
             <label>Model list override <span class="optional">optional</span><input id="remote-models" placeholder="Comma-separated deployment or model IDs"></label>
           </div>
           <div class="model-picker"><label>Available models<select id="models" disabled><option value="">Load models to see available choices</option></select></label><button id="load-models" type="button" class="secondary">Load models</button></div>
-          <label>Default model<input id="model" placeholder="Select above or enter a model ID"></label>
+          <label>Model<input id="model" placeholder="Select above or enter a model ID"></label>
           <p id="model-capabilities" class="hint" role="status">Capabilities not loaded for this model. Click Load models.</p>
           <p class="hint">Load models reads capabilities and maximum context from Ollama without loading weights for generation. Save settings stores the selected model and its metadata snapshot. Maximum context is not the active allocation; research rechecks capabilities before running.</p>
         </section>

@@ -36,13 +36,21 @@ class ResearchRequest(StrictModel):
     risk_tolerance: Literal["low", "medium", "high"] = "medium"
     horizon_years: int = Field(default=5, ge=1, le=50)
     include_portfolio: bool = False
+    include_financial_data: bool = False
     consent_remote: bool = False
     consent_search: bool = False
+    allow_tool_approval: bool = False
     compact_context: bool = False
 
 
 class ChatRequest(ResearchRequest):
+    allow_tool_approval: bool = True
     conversation_id: str = Field(min_length=1, max_length=100)
+
+
+class ApprovalDecision(StrictModel):
+    approval_id: str = Field(min_length=1, max_length=100)
+    approved: bool = Field(strict=True)
 
 
 class StopRequest(StrictModel):
@@ -57,10 +65,23 @@ class Suggestion(StrictModel):
     source_ids: list[str] = Field(min_length=1)
 
 
+class SupportingFact(StrictModel):
+    text: str = Field(min_length=1)
+    source_ids: list[str] = Field(min_length=1)
+
+
 class Report(StrictModel):
     summary: str = Field(min_length=1)
     suggestions: list[Suggestion] = Field(max_length=20)
     limitations: list[str] = Field(min_length=1)
+    facts: list[SupportingFact] = Field(default_factory=list, max_length=50)
+    analysis: list[str] = Field(default_factory=list, max_length=50)
+    assumptions: list[str] = Field(default_factory=list, max_length=50)
+    recommendation: str | None = None
+    alternatives: list[str] = Field(default_factory=list, max_length=20)
+    risks: list[str] = Field(default_factory=list, max_length=30)
+    confidence: Literal["low", "moderate", "high"] | None = None
+    data_as_of: str | None = Field(default=None, max_length=100)
 
 
 class QuoteArgs(StrictModel):
@@ -148,12 +169,16 @@ class AppSettingsUpdate(ConnectionOptions, ModelPreference):
         return self
 
 
-def validation_feedback(error: ValidationError) -> list[dict]:
+def validation_feedback(
+    error: ValidationError, extra_fields: set[str] | None = None
+) -> list[dict]:
     known_fields = (
         Report.model_fields.keys()
         | Suggestion.model_fields.keys()
         | QuoteArgs.model_fields.keys()
         | SearchArgs.model_fields.keys()
+        | SupportingFact.model_fields.keys()
+        | (extra_fields or set())
     )
     issues = []
     for item in error.errors(include_input=False, include_context=False, include_url=False)[:8]:

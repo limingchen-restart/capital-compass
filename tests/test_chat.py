@@ -6,11 +6,13 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from capital_compass import agent, web
-from capital_compass.config import Settings
-from capital_compass.context import HISTORY_CHAR_BUDGET
-from capital_compass.history import ConversationNotFound, History
-from capital_compass.schemas import ResearchRequest
+from capital_compass.api import web
+from capital_compass.configuration.config import Settings
+from capital_compass.core.schemas import ResearchRequest
+from capital_compass.data.history import ConversationNotFound, History
+from capital_compass.runtime import agent_orchestrator as agent
+from capital_compass.runtime import planner, tool_executor
+from capital_compass.runtime.context_manager import HISTORY_CHAR_BUDGET
 
 
 def request(**kwargs):
@@ -96,6 +98,16 @@ def test_activity_is_live_authenticated_bounded_and_reports_failures(monkeypatch
                 assert live["status"] == "running"
                 assert live["events"][-1]["stage"] == "model"
                 assert live["turn_id"] is not None
+                assert client.put(
+                    "/api/settings", headers=headers, json={"model": "qwen3:4b"}
+                ).status_code == 409
+                assert client.post(
+                    "/api/chat", headers=headers,
+                    json=request(conversation_id=chat["id"], model="qwen3:4b"),
+                ).status_code == 409
+                assert client.get(
+                    f"/api/conversations/{chat['id']}", headers=headers
+                ).json()["model"] == "test"
                 assert client.get(
                     f"/api/conversations/{other['id']}/activity", headers=headers
                 ).json() == {"turn_id": None, "status": "idle", "events": []}
@@ -227,15 +239,91 @@ def test_chat_cannot_move_history_to_another_provider_or_bypass_consent(monkeypa
         )
         assert (
             client.post(
-                "/api/chat",
-                headers=headers,
-                json=request(conversation_id=local["id"], model="different"),
+                "/api/chat", json=request(conversation_id=local["id"]),
+            ).status_code
+            == 403
+        )
+        remote = History(tmp_path / "history.sqlite3", recover_pending=False).create(
+            ResearchRequest(**request(provider="remote"))
+        )
+        assert (
+            client.post(
+                "/api/chat", headers=headers, json=request(conversation_id=remote["id"]),
             ).status_code
             == 409
         )
         assert (
             client.get(f"/api/conversations/{local['id']}", headers=headers).json()["turns"] == []
         )
+
+
+def test_switching_models_preserves_history_and_persists_selection(monkeypatch, tmp_path):
+    seen = []
+
+    class FakeAgent:
+        def __init__(self, settings):
+            pass
+
+        def run(self, body, history, **kwargs):
+            seen.append((body.model, history))
+            return result()
+
+    monkeypatch.setattr(web, "Agent", FakeAgent)
+    settings = Settings(_env_file=None, history_db_path=tmp_path / "history.sqlite3")
+    with TestClient(web.create_app(settings), base_url="http://localhost") as client:
+        headers = {"X-Session-Token": client.get("/api/session").json()["token"]}
+        chat = client.post(
+            "/api/conversations", headers=headers, json=request(model="deepseek-r1:14b")
+        ).json()
+        path = f"/api/conversations/{chat['id']}"
+        assert client.post(
+            "/api/chat", headers=headers,
+            json=request(conversation_id=chat["id"], model="deepseek-r1:14b"),
+        ).status_code == 200
+        original = client.get(path, headers=headers).json()["turns"][0]
+        response = client.put(
+            "/api/settings", headers=headers, json={"model": "qwen3:4b"}
+        )
+        assert response.status_code == 200
+        assert response.json()["model"]["model"] == "qwen3:4b"
+        assert client.post(
+            "/api/chat", headers=headers,
+            json=request(conversation_id=chat["id"], model="qwen3:4b", question="What about risk?"),
+        ).status_code == 200
+        saved = client.get(path, headers=headers).json()
+        assert saved["id"] == chat["id"]
+        assert saved["title"] == chat["title"]
+        assert saved["context_after_turn"] == 0
+        assert saved["model"] == "qwen3:4b"
+        assert saved["turns"][0] == original
+        assert saved["turns"][1]["request"]["model"] == "qwen3:4b"
+        assert len(saved["turns"]) == 2
+        assert seen[0] == ("deepseek-r1:14b", [])
+        assert seen[1] == ("qwen3:4b", [original])
+
+    with TestClient(web.create_app(settings), base_url="http://localhost") as client:
+        headers = {"X-Session-Token": client.get("/api/session").json()["token"]}
+        assert client.get(path, headers=headers).json() == saved
+        assert client.get("/api/settings", headers=headers).json()["model"]["model"] == "qwen3:4b"
+
+
+def test_model_change_and_new_turn_are_atomic(monkeypatch, tmp_path):
+    store = History(tmp_path / "history.sqlite3")
+    body = ResearchRequest(**request(model="deepseek-r1:14b"))
+    chat = store.create(body)
+    store.finish(store.append(chat["id"], body), result=result())
+    original = store.get(chat["id"])
+    encode = store.encode
+
+    def fail_request_write(value, scope):
+        if scope.startswith("turns:"):
+            raise RuntimeError("Simulated request encryption failure")
+        return encode(value, scope)
+
+    monkeypatch.setattr(store, "encode", fail_request_write)
+    with pytest.raises(RuntimeError, match="request encryption failure"):
+        store.append(chat["id"], ResearchRequest(**request(model="qwen3:4b")))
+    assert store.get(chat["id"]) == original
 
 
 def test_unexpected_reply_failure_is_not_left_pending(monkeypatch, tmp_path):
@@ -307,8 +395,8 @@ def test_agent_replays_history_but_keeps_past_citations_separate(monkeypatch):
             seen.append(list(messages))
             return next(replies)
 
-    monkeypatch.setattr(agent, "Provider", FakeProvider)
-    monkeypatch.setattr(agent.tools, "quote", lambda symbol: {"close": 100})
+    monkeypatch.setattr(planner, "Provider", FakeProvider)
+    monkeypatch.setattr(tool_executor.tools, "quote", lambda symbol: {"close": 100})
     previous = result()
     previous["report"]["suggestions"] = [
         {
@@ -320,7 +408,7 @@ def test_agent_replays_history_but_keeps_past_citations_separate(monkeypatch):
         }
     ]
     turn = {"id": 1, "created_at": "2026-11-08", "request": request(), "result": previous}
-    answer = agent.Agent(Settings()).run(
+    answer = agent.AgentOrchestrator(Settings()).run(
         ResearchRequest(**request(question="What about risk?")), history=[turn]
     )
     assert seen[0][1]["content"] == "Compare VTI and BND"
@@ -343,11 +431,11 @@ def test_history_context_budget_omissions_are_explicit(monkeypatch):
             seen.extend(messages)
             raise ValueError("stop after inspecting context")
 
-    monkeypatch.setattr(agent, "Provider", FakeProvider)
+    monkeypatch.setattr(planner, "Provider", FakeProvider)
     prior = result()
     prior["report"]["summary"] = "x" * (HISTORY_CHAR_BUDGET + 1)
     with pytest.raises(ValueError, match="stop"):
-        agent.Agent(Settings()).run(
+        agent.AgentOrchestrator(Settings()).run(
             ResearchRequest(**request()),
             history=[{"id": 1, "created_at": "2026-11-08", "request": request(), "result": prior}],
         )

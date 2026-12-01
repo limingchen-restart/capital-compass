@@ -1,167 +1,47 @@
+"""Encrypted checkpoint persistence, validation and recovery."""
+
+from __future__ import annotations
+
 import json
 import logging
 import sqlite3
 from collections.abc import Callable
 from copy import deepcopy
-from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
 from pydantic import ValidationError
 
-from capital_compass.execution import (
+from capital_compass.core.schemas import ResearchRequest
+from capital_compass.runtime.execution_state import (
+    ExecutionConflict,
     ExecutionError,
     ExecutionState,
+    ExecutionStateManager,
     ExecutionStatus,
-    ExecutionStep,
-    PlanStage,
-    PlanVersion,
-    StepStatus,
 )
-from capital_compass.schemas import ResearchRequest
-from capital_compass.secure_storage import StorageProtectionError
+from capital_compass.security.secure_storage import StorageProtectionError
 
 if TYPE_CHECKING:
-    from capital_compass.history import History
+    from capital_compass.data.history import History
 
 logger = logging.getLogger(__name__)
-
-
-class ExecutionConflict(ValueError):
-    pass
 
 
 class ExecutionNotFound(ValueError):
     pass
 
 
-class ExecutionStateManager:
-    """Own execution lifecycle, plans, records and atomic SQLite checkpoint recovery."""
-
-    def __init__(self, history: "History | None" = None):
+class CheckpointStore:
+    def __init__(self, history: History | None = None):
         self.history = history
-
-    @staticmethod
-    def revise_plan(
-        state: ExecutionState, reason: str, *, protocol: Literal["native", "json"] | None = None,
-        report_only: bool | None = None,
-    ):
-        protocol = protocol or ("json" if state.structured_tools else "native")
-        previous = state.plans[-1] if state.plans else None
-        report_only = (
-            previous.report_only if previous is not None else False
-        ) if report_only is None else report_only
-        if previous is not None and (
-            previous.tool_protocol == protocol and previous.report_only == report_only
-        ):
-            return
-        research_tools = ["yahoo_quote"]
-        if state.request.include_portfolio:
-            research_tools.append("broker_holdings")
-        if state.request.consent_search:
-            research_tools.append("web_search")
-        state.plans.append(PlanVersion(
-            version=len(state.plans) + 1, reason=reason,
-            created_at=state.created_at if previous is None else datetime.now(UTC).isoformat(),
-            tool_protocol=protocol, report_only=report_only,
-            stages=[
-                PlanStage(id="research", title="Gather authorized evidence", tools=research_tools),
-                PlanStage(
-                    id="report", title="Validate an evidence-backed report",
-                    tools=["submit_report"], depends_on=["research"],
-                ),
-            ],
-        ))
+        self.state_manager = ExecutionStateManager()
 
     def checkpoint(
         self, state: ExecutionState, writer: Callable[[ExecutionState], None] | None = None,
     ):
-        if not state.plans:
-            self.revise_plan(state, "initial_harness_plan")
-        state.updated_at = datetime.now(UTC).isoformat()
-        state.checkpoint_sequence += 1
+        self.state_manager.mark_checkpoint(state)
         if writer is not None:
             writer(state)
-
-    def start_step(
-        self, state: ExecutionState, *, kind: Literal["model", "tool"], name: str, iteration: int,
-        logical_key: str, input: dict | None = None,
-    ) -> ExecutionStep:
-        if not state.plans:
-            self.revise_plan(state, "initial_harness_plan")
-        previous = [record for record in state.records if record.logical_key == logical_key]
-        pending = next((record for record in previous if record.status == "pending"), None)
-        if pending is None:
-            pending = ExecutionStep(
-                logical_key=logical_key, iteration=iteration,
-                attempt=len(previous) + 1, plan_version=state.plans[-1].version,
-                stage="report" if name == "submit_report" or state.plans[-1].report_only else "research",
-                kind=kind, name=name, input=deepcopy(input or {}),
-            )
-            state.records.append(pending)
-        pending.status = "running"
-        pending.started_at = datetime.now(UTC).isoformat()
-        return pending
-
-    @staticmethod
-    def finish_step(
-        state: ExecutionState, record: ExecutionStep, *, result: dict | None = None,
-        error: ExecutionError | None = None, status: StepStatus | None = None,
-    ):
-        if record.status not in {"pending", "running"}:
-            raise ExecutionConflict("Execution step has already finished.")
-        record.status = status or ("failed" if error is not None else "completed")
-        record.finished_at = datetime.now(UTC).isoformat()
-        record.result = deepcopy(result)
-        if error is not None:
-            error = error.model_copy(update={"step_id": record.id}, deep=True)
-            record.error = error
-            state.errors.append(error)
-
-    @staticmethod
-    def schedule_tools(state: ExecutionState, calls: list[dict], iteration: int):
-        for index, call in enumerate(calls):
-            name = call["function"]["name"]
-            state.records.append(ExecutionStep(
-                logical_key=f"tool:{iteration}:{index}", iteration=iteration, attempt=1,
-                plan_version=state.plans[-1].version,
-                stage="report" if name == "submit_report" else "research",
-                kind="tool", name=name,
-                input={"call_id": call["id"], "arguments": call["function"]["arguments"]},
-            ))
-
-    def transition(
-        self, state: ExecutionState, status: ExecutionStatus,
-        error: ExecutionError | None = None,
-    ):
-        state.status = status
-        if error is not None:
-            state.errors.append(error)
-        step_statuses: dict[ExecutionStatus, StepStatus] = {
-            "failed": "failed", "interrupted": "interrupted",
-            "stopped": "stopped", "completed": "skipped",
-        }
-        for record in state.records:
-            if record.status == "running" or (
-                record.status == "pending" and status in {"stopped", "completed"}
-            ):
-                step_status = step_statuses.get(status)
-                if step_status is not None:
-                    self.finish_step(
-                        state, record, status=step_status,
-                        error=error if record.status == "running" else None,
-                    )
-
-    def recover_steps(self, state: ExecutionState):
-        for record in state.records:
-            if record.status == "running":
-                self.finish_step(
-                    state, record, status="interrupted",
-                    error=ExecutionError(
-                        error_type="Interrupted",
-                        message="Execution ended before this step result was checkpointed.",
-                        retryable=True,
-                    ),
-                )
 
     def read_state(self, payload: str, turn_status: str | None = None) -> ExecutionState:
         try:
@@ -171,21 +51,24 @@ class ExecutionStateManager:
                 "Saved execution checkpoint is invalid or incompatible. Start a new message."
             ) from exc
         if not state.plans:
-            self.revise_plan(state, "legacy_checkpoint_adoption")
+            self.state_manager.revise_plan(state, "legacy_checkpoint_adoption")
         if turn_status is not None:
             statuses: dict[str, ExecutionStatus] = {
                 "pending": "running", "completed": "completed", "failed": "failed",
                 "interrupted": "interrupted", "stopped": "stopped",
+                "waiting_approval": "waiting_approval",
             }
             if turn_status not in statuses:
                 raise ValueError("Saved execution status is invalid.")
             state.status = statuses[turn_status]
         return state
 
-    def initialize(self, db: sqlite3.Connection):
+    def initialize(self, db: sqlite3.Connection, *, recover_pending: bool = True):
         db.execute("""CREATE TABLE IF NOT EXISTS executions (
             turn_id INTEGER PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE,
             state_json TEXT NOT NULL, updated_at TEXT NOT NULL)""")
+        if not recover_pending:
+            return
         for row in db.execute(
             "SELECT e.turn_id,e.state_json FROM executions e "
             "JOIN turns t ON t.id=e.turn_id WHERE t.status='pending'"
@@ -205,7 +88,7 @@ class ExecutionStateManager:
                      row["turn_id"]),
                 )
                 continue
-            self.transition(state, "interrupted", ExecutionError(
+            self.state_manager.transition(state, "interrupted", ExecutionError(
                 error_type="ProcessInterrupted",
                 message="Server restarted before execution completed.", retryable=True,
             ))
@@ -245,7 +128,7 @@ class ExecutionStateManager:
             self._store().decode(payload, f"executions:{turn_id}:state"), status
         )
 
-    def _store(self) -> "History":
+    def _store(self) -> History:
         if self.history is None:
             raise ExecutionConflict("Execution persistence requires a history store.")
         return self.history
@@ -288,6 +171,8 @@ class ExecutionStateManager:
                     ):
                         raise ExecutionConflict("Previously recorded execution steps cannot be rewritten.")
             self._write(db, turn_id, state)
+            if state.status == "waiting_approval":
+                db.execute("UPDATE turns SET status='waiting_approval' WHERE id=?", (turn_id,))
 
     @staticmethod
     def _summary(state: ExecutionState, turn_id: int, context_after_turn: int) -> dict:
@@ -295,6 +180,7 @@ class ExecutionStateManager:
         result["context_cleared"] = turn_id <= context_after_turn
         if result["context_cleared"]:
             result["can_resume"] = False
+            result["can_approve"] = False
         return result
 
     def summary_db(
@@ -353,14 +239,36 @@ class ExecutionStateManager:
                 (turn_id, row["status"]),
             ).rowcount != 1:
                 raise ExecutionConflict("Execution state changed. Refresh before resuming.")
-            self.recover_steps(state)
-            self.transition(state, "running")
+            self.state_manager.recover_steps(state)
+            self.state_manager.transition(state, "running")
             self.checkpoint(state)
             self._write(db, turn_id, state)
             db.execute(
                 "UPDATE conversations SET updated_at=? WHERE id=?",
                 (state.updated_at, conversation_id),
             )
+            return state
+
+    def decide_approval(
+        self, conversation_id: str, turn_id: int, approval_id: str, approved: bool,
+    ) -> ExecutionState:
+        with self._store()._db() as db:
+            row = self._execution_row(db, conversation_id, turn_id)
+            if row["status"] != "waiting_approval" or turn_id <= row["context_after_turn"]:
+                raise ExecutionConflict("This approval is no longer pending. Refresh the chat.")
+            state = self._read_execution(row["state_json"], turn_id, row["status"])
+            approval = state.tool_approval
+            if approval is None or approval.id != approval_id or approval.decision != "pending":
+                raise ExecutionConflict("Approval changed. Refresh before deciding.")
+            if state.request != ResearchRequest.model_validate_json(self._store().decode(
+                row["request_json"], f"turns:{turn_id}:request",
+            )):
+                raise ExecutionConflict("Execution request does not match its checkpoint.")
+            approval.decision = "approved" if approved else "denied"
+            self.state_manager.transition(state, "running")
+            self.checkpoint(state)
+            self._write(db, turn_id, state)
+            db.execute("UPDATE turns SET status='pending',error=NULL WHERE id=?", (turn_id,))
             return state
 
     def finish(
@@ -384,7 +292,8 @@ class ExecutionStateManager:
                 state.result = deepcopy(result) if result is not None else state.result
                 if result is not None:
                     state.phase = "completed"
-                self.transition(
+                state.tool_approval = None
+                self.state_manager.transition(
                     state, status, ExecutionError(
                         error_type="Stopped" if stopped else "ExecutionFailed",
                         message=error, retryable=not stopped,

@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 import httpx
 import yfinance as yf
 
-from capital_compass.config import Settings
+from capital_compass.configuration.config import Settings
 
 
 def quote(symbol: str) -> dict:
@@ -14,9 +14,13 @@ def quote(symbol: str) -> dict:
         raise ValueError(f"No Yahoo Finance price history for {symbol}.")
     last = history.iloc[-1]
     price = float(last["Close"])
-    if not math.isfinite(price):
+    if not math.isfinite(price) or price <= 0:
         raise ValueError(f"Yahoo Finance returned an invalid price for {symbol}.")
     metadata = ticker.history_metadata
+    price_at = history.index[-1].to_pydatetime()
+    now = datetime.now(UTC)
+    if price_at.tzinfo is None or price_at > now:
+        raise ValueError("Yahoo Finance price timestamp is missing a timezone or is in the future.")
     return {
         "symbol": symbol.upper(),
         "name": metadata.get("shortName") or metadata.get("longName"),
@@ -26,6 +30,10 @@ def quote(symbol: str) -> dict:
         "volume": int(last["Volume"]),
         "price_as_of": history.index[-1].isoformat(),
         "retrieved_at": datetime.now(UTC).isoformat(),
+        "provider": "Yahoo Finance",
+        "data_kind": "historical",
+        "timezone": str(price_at.tzinfo),
+        "data_quality": "stale" if (now - price_at).days > 4 else "historical",
         "url": f"https://finance.yahoo.com/quote/{symbol}/",
         "limitations": "Daily historical close, not an executable or real-time quote.",
     }

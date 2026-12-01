@@ -1,8 +1,8 @@
 import pytest
 from fastapi.testclient import TestClient
 
-from capital_compass.config import Settings
-from capital_compass.web import create_app
+from capital_compass.api.web import create_app
+from capital_compass.configuration.config import Settings
 
 
 @pytest.mark.parametrize(

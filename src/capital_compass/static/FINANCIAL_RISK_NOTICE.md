@@ -22,10 +22,23 @@ No trades are executed. Broker access is for account information through
 Plaid Investments; the app has no order-placement tools. Connecting a broker
 does not authorize trading.
 
-Trading, downloading tax documents and summarizing tax documents are roadmap
-items, not current capabilities. Do not rely on the app to file taxes, calculate
+Trading, tax filing and downloading tax documents are out of scope.
+Deterministic, user-rate-based US capital-gains estimates and assumption-based
+retirement/DCF projections are decision-support calculations, not professional
+tax advice, verified fair values or guaranteed outcomes. Do not rely on the app to file taxes, calculate
 tax liability, maintain legally required records or meet filing deadlines.
 New capabilities will require separate permissions, safeguards and updated notices.
+
+Manual open lots, account cash and assets must be reconciled and confirmed by the
+user. Transaction journal entries are not automatically applied to holdings; stock
+splits, transfers, fees and reinvestments require manual reconciliation. Broker and
+manual accounts can overlap and must not be added together blindly. Unknown cost
+basis is not zero. FX conversion and ETF look-through are not implemented.
+
+Scheduled monitoring uses historical closes and estimated earnings dates, not
+real-time alerts. It runs only while the local server is running; data outages or
+staleness can prevent alerts. News links are not verified material events. Portfolio
+review thresholds are prompts for review, not suitability determinations.
 
 ## Market data and investment risk
 

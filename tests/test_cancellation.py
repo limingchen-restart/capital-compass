@@ -7,10 +7,13 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from capital_compass import agent, providers, web
-from capital_compass.cancellation import RunControl, RunStopped
-from capital_compass.config import Settings
-from capital_compass.history import History
+from capital_compass.api import web
+from capital_compass.configuration.config import Settings
+from capital_compass.data.history import History
+from capital_compass.integrations import providers
+from capital_compass.runtime import agent_orchestrator as agent
+from capital_compass.runtime import planner, tool_executor
+from capital_compass.runtime.cancellation import RunControl, RunStopped
 
 
 @pytest.mark.parametrize("preflight", [False, True])
@@ -92,14 +95,14 @@ def test_stopping_during_read_only_tool_prevents_all_further_agent_steps(monkeyp
         finished.set()
         return {"symbol": symbol, "close": 100}
 
-    monkeypatch.setattr(agent, "Provider", Provider)
-    monkeypatch.setattr(agent.tools, "quote", quote)
+    monkeypatch.setattr(planner, "Provider", Provider)
+    monkeypatch.setattr(tool_executor.tools, "quote", quote)
     control = RunControl()
-    from capital_compass.schemas import ResearchRequest
+    from capital_compass.core.schemas import ResearchRequest
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(
-            agent.Agent(Settings()).run,
+            agent.AgentOrchestrator(Settings()).run,
             ResearchRequest(model="test", question="Compare funds"),
             control=control,
         )

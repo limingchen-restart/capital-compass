@@ -6,12 +6,12 @@ from urllib.parse import urlparse
 from keyring.errors import KeyringError
 from pydantic import SecretStr, ValidationError
 
-from capital_compass.config import SECRET_FIELDS, Settings
-from capital_compass.history import History
-from capital_compass.providers import require_local_provider, validate_provider_url
-from capital_compass.schemas import AppSettingsUpdate, ConnectionOptions, ModelPreference
-from capital_compass.secure_storage import StorageProtectionError
-from capital_compass.secure_storage import credentials as keyring
+from capital_compass.configuration.config import SECRET_FIELDS, Settings
+from capital_compass.core.schemas import AppSettingsUpdate, ConnectionOptions, ModelPreference
+from capital_compass.data.history import History
+from capital_compass.integrations.providers import require_local_provider, validate_provider_url
+from capital_compass.security.secure_storage import StorageProtectionError
+from capital_compass.security.secure_storage import credentials as keyring
 
 
 class SavedSettings(ConnectionOptions):

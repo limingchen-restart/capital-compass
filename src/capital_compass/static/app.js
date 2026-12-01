@@ -2,6 +2,8 @@ const $ = (id) => document.getElementById(id);
 let sessionToken = "";
 let savedSettings;
 let conversation = null;
+let conversations = [];
+let loadingConversation = false;
 let busy = false;
 let activeRun = null;
 let stopRequested = false;
@@ -21,6 +23,31 @@ const secretFields = {
   plaid_secret: ["plaid-key", "clear-plaid-key", "plaid-key-state"],
   tavily_api_key: ["search-key", "clear-search-key", "search-key-state"],
 };
+const compactLayout = matchMedia("(max-width: 760px)");
+const permissionFields = ["include", "include-finance", "search-consent", "compact-context"];
+
+function setSidebarOpen(open, restoreFocus = false) {
+  $("workspace").classList.toggle("sidebar-collapsed", !open);
+  $("workspace").classList.toggle("sidebar-open", open);
+  $("workspace-sidebar").inert = !open;
+  $("chat-panel").inert = compactLayout.matches && open;
+  $("sidebar-toggle").setAttribute("aria-expanded", String(open));
+  $("sidebar-backdrop").hidden = !open || !compactLayout.matches;
+  if (compactLayout.matches && open) {
+    ($("new-chat").disabled ? $("open-settings") : $("new-chat")).focus();
+  } else if (restoreFocus) $("sidebar-toggle").focus();
+}
+
+function resizeComposer() {
+  $("question").style.height = "auto";
+  $("question").style.height = `${Math.min($("question").scrollHeight, 200)}px`;
+}
+
+function updatePermissions() {
+  const enabled = permissionFields.filter((id) => $(id).checked).length;
+  $("permissions-label").textContent = enabled
+    ? `Context (${enabled} enabled)` : "Context & permissions";
+}
 
 function status(id, text = "", error = false) {
   $(id).textContent = text;
@@ -43,34 +70,48 @@ async function api(path, options = {}) {
 }
 
 function activeSelection() {
-  return conversation || (savedSettings?.model.provider === "ollama" ? savedSettings.model
-    : { provider: "ollama", model: "" });
+  if (conversation?.provider === "remote") return conversation;
+  return savedSettings?.model.provider === "ollama" ? savedSettings.model
+    : { provider: "ollama", model: "" };
 }
 
 function updateWorkspace() {
   const selection = activeSelection();
+  const unavailable = busy || loadingConversation;
+  const awaitingApproval = conversation?.turns?.some(
+    (turn) => turn.status === "waiting_approval" && turn.execution?.can_approve,
+  );
+  $("chat-title").textContent = conversation?.title || "New conversation";
+  $("chat-title").title = conversation?.title || "New conversation";
   $("active-model").textContent = selection.model
     ? `${selection.provider === "ollama" ? "Local" : "Remote"} / ${selection.model}`
     : "Choose a model in Settings";
-  $("active-model").title = conversation
-    ? "This chat keeps its original provider and model. Start a new chat to use saved defaults."
-    : "Default model for your next conversation";
+  $("active-model").title = selection.provider === "remote"
+    ? "Saved remote chat (read-only)"
+    : "Model for your next message. Change it in Settings without starting a new chat.";
   $("remote-consent-row").hidden = true;
-  $("delete-chat").disabled = busy || !conversation;
-  $("clear-context").disabled = busy || !conversation;
-  for (const id of ["new-chat", "history-list"]) $(id).disabled = busy || !savedSettings;
-  $("submit").disabled = busy || !savedSettings || selection.provider === "remote";
-  $("question").disabled = busy || !savedSettings || selection.provider === "remote";
+  $("delete-chat").disabled = unavailable || !conversation;
+  $("clear-context").disabled = unavailable || !conversation;
+  for (const id of ["new-chat", "history-search", "active-model"]) $(id).disabled = unavailable || !savedSettings;
+  $("history-list").setAttribute("aria-busy", String(loadingConversation));
+  document.querySelectorAll("[data-conversation-id]").forEach((button) => {
+    button.disabled = unavailable || !savedSettings;
+    button.setAttribute("aria-current", button.dataset.conversationId === conversation?.id ? "page" : "false");
+  });
+  $("submit").disabled = unavailable || awaitingApproval || !savedSettings || selection.provider === "remote";
+  $("question").disabled = unavailable || awaitingApproval || !savedSettings || selection.provider === "remote";
   $("question").placeholder = selection.provider === "remote"
     ? "Remote chat is read-only. Choose a local model in Settings and start a new chat."
-    : "Ask a question or describe a research task...";
-  $("save-settings").disabled = busy;
+    : awaitingApproval ? "Approve, deny or stop the requested tool to continue."
+      : "Ask a question or describe a research task...";
+  $("save-settings").disabled = unavailable;
   $("stop-agent").hidden = !busy || !activeRun;
   $("stop-agent").disabled = stopRequested;
   $("stop-agent").textContent = stopRequested ? "Stopping..." : "Stop";
-  document.querySelectorAll("[data-resume-turn]").forEach((button) => {
-    button.disabled = busy || conversation?.provider === "remote";
+  document.querySelectorAll("[data-resume-turn], [data-approval-turn]").forEach((button) => {
+    button.disabled = unavailable || conversation?.provider === "remote";
   });
+  updatePermissions();
 }
 
 function setBusy(value) {
@@ -112,7 +153,9 @@ function startActivity(conversationId, previousTurnId, onComplete = null) {
     if (data.status === "stopping") stopRequested = true;
     updateWorkspace();
     const event = data.events.at(-1);
-    if (!event || event.id === lastEventId) return;
+    if (!event || (
+      event.id === lastEventId && event.created_at === lastEvent?.created_at
+    )) return;
     lastEventId = event.id;
     lastEvent = event;
     const scroll = $("chat-scroll");
@@ -139,7 +182,7 @@ function startActivity(conversationId, previousTurnId, onComplete = null) {
       render(data);
       status("activity-warning");
       if (onComplete && data.turn_id > previousTurnId
-          && ["completed", "failed", "stopped"].includes(data.status)) {
+          && ["completed", "failed", "stopped", "waiting_approval"].includes(data.status)) {
         await monitor.finish(data.status === "completed", data.status === "stopped");
         await onComplete(data);
       }
@@ -161,9 +204,11 @@ function startActivity(conversationId, previousTurnId, onComplete = null) {
       catch (error) { status("activity-warning", `Could not refresh final activity: ${error.message}`, true); }
       $("activity-panel").dataset.running = "false";
       const cancelled = stoppedByUser || lastEvent?.stage === "stopped";
-      $("activity-title").textContent = cancelled ? "Research stopped" : success ? "Research complete"
+      const awaitingApproval = lastEvent?.stage === "waiting_approval";
+      $("activity-title").textContent = awaitingApproval ? "Waiting for tool approval"
+        : cancelled ? "Research stopped" : success ? "Research complete"
         : lastEvent?.stage === "failed" ? "Research failed" : "Request interrupted";
-      if (!success && !cancelled && lastEvent?.stage !== "failed") {
+      if (!success && !cancelled && !awaitingApproval && lastEvent?.stage !== "failed") {
         $("activity-current").textContent = "The request was interrupted. Research may still be running on the server; reopen the chat to check.";
       }
       tick();
@@ -263,6 +308,7 @@ function selectSettingsTab(name) {
 
 function openSettings(tab = "models") {
   if (!savedSettings) return;
+  $("context-tools").open = false;
   fillSettings();
   selectSettingsTab(tab);
   status("settings-status", "Secrets are kept in OS credential storage and are never shown again.");
@@ -283,6 +329,11 @@ function message(role, text) {
   element.className = `message ${role}`;
   const heading = document.createElement("h3");
   heading.textContent = role === "user" ? "You" : "CapitalCompass";
+  const avatar = document.createElement("span");
+  avatar.className = "message-avatar";
+  avatar.setAttribute("aria-hidden", "true");
+  avatar.textContent = role === "user" ? "Y" : "C";
+  heading.prepend(avatar);
   element.append(heading);
   if (text) paragraph(element, text);
   $("transcript").append(element);
@@ -292,6 +343,17 @@ function message(role, text) {
 function renderReport(result) {
   const element = message("assistant");
   paragraph(element, result.report.summary);
+  if (result.clarification) {
+    paragraph(element, `Please provide: ${result.clarification.missing_fields.join(", ")}. Reply in chat to continue with fresh evidence.`, "hint");
+  }
+  for (const fact of result.report.facts || []) {
+    paragraph(element, `Fact: ${fact.text} [${fact.source_ids.join(", ")}]`);
+  }
+  for (const [key, label] of [["analysis", "Analysis"], ["assumptions", "Assumptions"], ["alternatives", "Alternatives"], ["risks", "Risks"]]) {
+    if (result.report[key]?.length) paragraph(element, `${label}: ${result.report[key].join("; ")}`);
+  }
+  if (result.report.recommendation) paragraph(element, `Recommendation: ${result.report.recommendation}`);
+  if (result.report.data_as_of) paragraph(element, `Data as of: ${result.report.data_as_of}. Confidence: ${result.report.confidence || "Unspecified"}.`, "hint");
   for (const suggestion of result.report.suggestions) {
     const card = document.createElement("section");
     card.className = "suggestion";
@@ -396,19 +458,24 @@ function renderConversation() {
     if (turn.result) element = renderReport(turn.result);
     else {
       element = message("assistant");
-      paragraph(element, turn.status === "pending"
+      paragraph(element, turn.status === "waiting_approval"
+        ? turn.execution?.context_cleared
+          ? "This tool approval expired when context was cleared."
+          : "The agent needs your permission to run a tool."
+        : turn.status === "pending"
         ? "Reply is still pending. If the server restarted, reopen this chat."
         : turn.error || "This reply failed. Please retry.",
-        turn.status === "stopped" ? "status" : "status error");
+        ["stopped", "waiting_approval"].includes(turn.status) ? "status" : "status error");
       if (turn.execution) {
         const state = turn.execution;
+        if (state.can_approve && state.approval) renderToolApproval(element, turn);
         paragraph(element, `Execution: ${state.status} / ${state.phase}. `
           + `${state.steps_used}/${state.max_steps} model steps used; `
           + `${state.pending_tool_calls} pending tool actions; `
           + `${state.evidence_sources} saved evidence sources.`, "hint");
         if (state.can_resume) {
           paragraph(element, "Resume reuses saved evidence with its original timestamps; "
-            + "it may be stale. The original model, permissions and step budget apply. "
+            + `it may be stale. The original model (${turn.request.model}), permissions and step budget apply. `
             + "An interrupted read-only tool may be retried.", "hint");
           const button = document.createElement("button");
           button.type = "button";
@@ -420,30 +487,98 @@ function renderConversation() {
         }
       }
     }
+    paragraph(element, `Model: ${turn.request.provider === "remote" ? "Remote" : "Local"} / ${turn.request.model}`, "hint");
     executionDetails(element, turn);
   }
   $("chat-scroll").scrollTop = $("chat-scroll").scrollHeight;
   updateWorkspace();
 }
 
+function renderToolApproval(parent, turn) {
+  const approval = turn.execution.approval;
+  const card = document.createElement("section");
+  card.className = "tool-approval";
+  card.setAttribute("aria-label", "Tool approval");
+  paragraph(card, `Requested tool: ${approval.call.function.name}`, "approval-title");
+  const labels = {
+    manual_financial_data: "Read saved manual financial records or decision journal",
+    broker_holdings: "Read linked broker holdings",
+    web_search: "Send a public-symbol query to Tavily",
+  };
+  for (const scope of approval.scopes) paragraph(card, labels[scope], "hint");
+  const args = document.createElement("pre");
+  args.textContent = JSON.stringify(JSON.parse(approval.call.function.arguments), null, 2);
+  card.append(args);
+  paragraph(card, "The agent is paused before executing this call. Approval applies only to this exact call "
+    + "(all listed steps for a read plan), not future calls. Denying lets the agent replan.", "hint");
+  const actions = document.createElement("div");
+  actions.className = "approval-actions";
+  for (const [label, action] of [
+    ["Approve", () => decideToolApproval(turn.id, approval.id, true)],
+    ["Deny", () => decideToolApproval(turn.id, approval.id, false)],
+    ["Stop execution", () => stopPendingApproval(turn.id)],
+  ]) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = label === "Approve" ? "" : "secondary";
+    button.dataset.approvalTurn = String(turn.id);
+    button.textContent = label;
+    button.onclick = action;
+    actions.append(button);
+  }
+  card.append(actions);
+  parent.append(card);
+}
+
 async function resumeExecution(turnId) {
   if (busy || !conversation || conversation.provider !== "ollama") return;
   if (!confirm("Resume with saved evidence that may be stale? No step budget is added. "
     + "An interrupted read-only tool may run again.")) return;
+  await continueExecution(turnId, "resume", null, "Resuming the saved execution...");
+}
+
+async function decideToolApproval(turnId, approvalId, approved) {
+  if (busy || !conversation || conversation.provider !== "ollama") return;
+  await continueExecution(turnId, "approval", { approval_id: approvalId, approved },
+    approved ? "Running the approved tool..." : "Tool denied. Letting the agent replan...");
+}
+
+async function stopPendingApproval(turnId) {
+  if (busy || !conversation) return;
+  const id = conversation.id;
+  setBusy(true);
+  try {
+    await api(`/api/conversations/${encodeURIComponent(id)}/stop`, {
+      method: "POST", body: JSON.stringify({ turn_id: turnId }),
+    });
+    $("activity-panel").hidden = true;
+    status("status", "Stopped by user.");
+    conversation = await api(`/api/conversations/${encodeURIComponent(id)}`);
+    renderConversation();
+    await loadHistory();
+  } catch (error) { status("status", error.message, true); }
+  finally {
+    setBusy(false);
+    focusApprovalOrComposer();
+  }
+}
+
+async function continueExecution(turnId, action, body, progressMessage) {
   const id = conversation.id;
   setBusy(true);
   let monitor = null;
   let completed = false;
   let stopped = false;
-  status("status", "Resuming the saved execution...");
+  status("status", progressMessage);
   try {
     monitor = startActivity(id, turnId - 1);
-    const response = await api(`/api/conversations/${encodeURIComponent(id)}/turns/${turnId}/resume`, {
-      method: "POST",
+    const response = await api(`/api/conversations/${encodeURIComponent(id)}/turns/${turnId}/${action}`, {
+      method: "POST", ...(body ? { body: JSON.stringify(body) } : {}),
     });
     stopped = response.status === "stopped";
-    completed = !stopped;
-    status("status", stopped ? "Stopped by user." : "");
+    completed = !stopped && response.status !== "waiting_approval";
+    status("status", stopped ? "Stopped by user."
+      : response.status === "waiting_approval" ? "Waiting for your tool approval." : "");
   } catch (error) {
     status("status", error.message, true);
   } finally {
@@ -455,44 +590,82 @@ async function resumeExecution(turnId) {
     } catch (error) { status("status", `History refresh failed: ${error.message}`, true); }
     activeRun = null;
     setBusy(false);
+    focusApprovalOrComposer();
   }
+}
+
+function focusApprovalOrComposer() {
+  const approval = document.querySelector(".tool-approval button:not(:disabled)");
+  (approval || $("question")).focus();
+}
+
+function renderHistory() {
+  const query = $("history-search").value.trim().toLocaleLowerCase();
+  const matches = conversations.filter((item) => item.title.toLocaleLowerCase().includes(query));
+  $("history-list").replaceChildren();
+  for (const item of matches) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.dataset.conversationId = item.id;
+    button.title = item.title;
+    const title = document.createElement("span");
+    title.className = "history-title";
+    title.textContent = item.title;
+    button.append(title);
+    button.onclick = async () => {
+      if (busy || loadingConversation) return;
+      try {
+        await openConversation(item.id);
+        status("status");
+        if (compactLayout.matches) setSidebarOpen(false, true);
+      } catch (error) { status("status", error.message, true); }
+    };
+    $("history-list").append(button);
+  }
+  if (!matches.length) {
+    paragraph($("history-list"), query ? "No matching conversations." : "Your conversations will appear here.", "history-empty");
+  }
+  updateWorkspace();
 }
 
 async function loadHistory() {
-  const data = await api("/api/conversations");
-  $("history-list").replaceChildren(new Option("Conversation history", ""));
-  for (const item of data.conversations) {
-    $("history-list").add(new Option(item.title, item.id));
-  }
-  $("history-list").value = conversation?.id || "";
+  conversations = (await api("/api/conversations")).conversations;
+  renderHistory();
 }
 
 async function openConversation(id) {
-  const next = await api(`/api/conversations/${encodeURIComponent(id)}`);
-  conversation = next;
-  $("activity-panel").hidden = true;
-  $("remote-consent").checked = false;
-  $("include").checked = false;
-  $("compact-context").checked = false;
-  renderConversation();
-  const pending = next.turns.find((turn) => turn.status === "pending");
-  if (pending) {
-    const activity = await api(`/api/conversations/${encodeURIComponent(id)}/activity`);
-    if (["running", "stopping"].includes(activity.status) && activity.turn_id === pending.id) {
-      setBusy(true);
-      startActivity(id, pending.id - 1, async (finished) => {
-        try {
-          conversation = await api(`/api/conversations/${encodeURIComponent(id)}`);
-          renderConversation();
-          await loadHistory();
-          status("status", finished.status === "stopped" ? "Stopped by user." : "");
-        } catch (error) { status("status", `History refresh failed: ${error.message}`, true); }
-        finally { activeRun = null; setBusy(false); }
-      });
-    } else {
-      conversation = await api(`/api/conversations/${encodeURIComponent(id)}`);
-      renderConversation();
+  loadingConversation = true;
+  updateWorkspace();
+  try {
+    const next = await api(`/api/conversations/${encodeURIComponent(id)}`);
+    conversation = next;
+    $("activity-panel").hidden = true;
+    $("remote-consent").checked = false;
+    $("include").checked = false;
+    $("compact-context").checked = false;
+    renderConversation();
+    const pending = next.turns.find((turn) => turn.status === "pending");
+    if (pending) {
+      const activity = await api(`/api/conversations/${encodeURIComponent(id)}/activity`);
+      if (["running", "stopping"].includes(activity.status) && activity.turn_id === pending.id) {
+        setBusy(true);
+        startActivity(id, pending.id - 1, async (finished) => {
+          try {
+            conversation = await api(`/api/conversations/${encodeURIComponent(id)}`);
+            renderConversation();
+            await loadHistory();
+            status("status", finished.status === "stopped" ? "Stopped by user." : "");
+          } catch (error) { status("status", `History refresh failed: ${error.message}`, true); }
+          finally { activeRun = null; setBusy(false); }
+        });
+      } else {
+        conversation = await api(`/api/conversations/${encodeURIComponent(id)}`);
+        renderConversation();
+      }
     }
+  } finally {
+    loadingConversation = false;
+    updateWorkspace();
   }
 }
 
@@ -578,6 +751,23 @@ async function connectBroker(resume = false) {
 
 $("open-settings").onclick = () => openSettings();
 $("active-model").onclick = () => openSettings();
+$("sidebar-toggle").onclick = () => setSidebarOpen($("sidebar-toggle").getAttribute("aria-expanded") !== "true");
+$("sidebar-backdrop").onclick = () => setSidebarOpen(false, true);
+compactLayout.addEventListener("change", (event) => setSidebarOpen(!event.matches));
+$("history-search").oninput = renderHistory;
+permissionFields.forEach((id) => { $(id).onchange = updatePermissions; });
+document.addEventListener("click", (event) => {
+  if (!$("context-tools").contains(event.target)) $("context-tools").open = false;
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || event.defaultPrevented || document.querySelector("dialog[open]")) return;
+  if ($("context-tools").open) {
+    $("context-tools").open = false;
+    $("permissions-label").focus();
+  } else if (compactLayout.matches && $("sidebar-toggle").getAttribute("aria-expanded") === "true") {
+    setSidebarOpen(false, true);
+  }
+});
 $("close-settings").onclick = () => $("settings-dialog").close();
 $("settings-dialog").onkeydown = (event) => {
   if (event.key === "Escape") {
@@ -640,7 +830,8 @@ $("load-models").onclick = async () => {
 };
 $("settings-form").onsubmit = async (event) => {
   event.preventDefault();
-  $("save-settings").disabled = true;
+  if (busy || loadingConversation) return;
+  setBusy(true);
   status("settings-status", "Saving settings securely...");
   try {
     savedSettings = await api("/api/settings", { method: "PUT", body: JSON.stringify(draftSettings()) });
@@ -649,27 +840,26 @@ $("settings-form").onsubmit = async (event) => {
     await refreshConnections();
     $("portfolio").hidden = true;
     $("portfolio").textContent = "";
-    status("settings-status", conversation ? "Saved. Start a new chat to use a different model." : "Settings saved. You're ready to chat.");
+    status("settings-status", conversation?.provider === "remote"
+      ? "Settings saved. This remote chat remains read-only; start a new local chat."
+      : "Settings saved. The selected model will be used for your next message, including in this chat.");
   } catch (error) { status("settings-status", error.message, true); }
-  finally { $("save-settings").disabled = busy; }
+  finally { setBusy(false); }
 };
 $("new-chat").onclick = () => {
+  if (busy || loadingConversation) return;
   conversation = null;
   $("activity-panel").hidden = true;
-  $("history-list").value = "";
   $("remote-consent").checked = false;
   $("include").checked = false;
   $("compact-context").checked = false;
   $("question").value = "";
+  $("context-tools").open = false;
+  resizeComposer();
   status("status");
   renderConversation();
+  if (compactLayout.matches) setSidebarOpen(false);
   $("question").focus();
-};
-$("history-list").onchange = async () => {
-  const id = $("history-list").value;
-  if (!id) { $("history-list").value = conversation?.id || ""; return; }
-  try { await openConversation(id); status("status"); }
-  catch (error) { status("status", error.message, true); $("history-list").value = conversation?.id || ""; }
 };
 $("clear-context").onclick = async () => {
   if (busy || !conversation || !confirm(
@@ -697,8 +887,9 @@ $("delete-chat").onclick = async () => {
   } catch (error) { status("status", error.message, true); }
 };
 document.querySelectorAll("[data-prompt]").forEach((button) => {
-  button.onclick = () => { $("question").value = button.dataset.prompt; $("question").focus(); };
+  button.onclick = () => { $("question").value = button.dataset.prompt; resizeComposer(); $("question").focus(); };
 });
+$("question").oninput = resizeComposer;
 $("question").onkeydown = (event) => {
   if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
     event.preventDefault();
@@ -724,9 +915,9 @@ $("stop-agent").onclick = async () => {
 $("research").onsubmit = async (event) => {
   event.preventDefault();
   const question = $("question").value.trim();
-  if (busy || !question || !savedSettings) return;
+  if (busy || loadingConversation || !question || !savedSettings) return;
   const selection = activeSelection();
-  if (!selection.model) { openSettings(); status("settings-status", "Choose a default model and save settings first.", true); return; }
+  if (!selection.model) { openSettings(); status("settings-status", "Choose a model and save settings first.", true); return; }
   if (selection.provider === "remote") {
     status("status", "Remote models are temporarily disabled. Choose a local model in Settings and start a new chat.", true);
     return;
@@ -736,6 +927,8 @@ $("research").onsubmit = async (event) => {
     risk_tolerance: savedSettings.options.default_risk_tolerance,
     horizon_years: savedSettings.options.default_horizon_years,
     include_portfolio: $("include").checked, consent_search: $("search-consent").checked,
+    include_financial_data: $("include-finance").checked,
+    allow_tool_approval: true,
     consent_remote: false,
     compact_context: $("compact-context").checked,
   };
@@ -752,19 +945,23 @@ $("research").onsubmit = async (event) => {
     $("empty-state").hidden = true;
     message("user", question);
     $("question").value = "";
+    resizeComposer();
+    $("context-tools").open = false;
     $("chat-scroll").scrollTop = $("chat-scroll").scrollHeight;
     const previousTurnId = conversation.turns?.at(-1)?.id || 0;
     activityMonitor = startActivity(conversation.id, previousTurnId);
     const response = await api("/api/chat", { method: "POST", body: JSON.stringify({ ...request, conversation_id: conversation.id }) });
     stoppedByUser = response.status === "stopped";
-    completed = !stoppedByUser;
+    completed = !stoppedByUser && response.status !== "waiting_approval";
     conversation = await api(`/api/conversations/${encodeURIComponent(conversation.id)}`);
     renderConversation();
     await loadHistory();
-    status("status", stoppedByUser ? "Stopped by user." : "");
+    status("status", stoppedByUser ? "Stopped by user."
+      : response.status === "waiting_approval" ? "Waiting for your tool approval." : "");
   } catch (error) {
     status("status", error.message, true);
     if (!$("question").value) $("question").value = question;
+    resizeComposer();
     if (conversation) {
       try {
         conversation = await api(`/api/conversations/${encodeURIComponent(conversation.id)}`);
@@ -776,7 +973,7 @@ $("research").onsubmit = async (event) => {
     if (activityMonitor) await activityMonitor.finish(completed, stoppedByUser);
     activeRun = null;
     setBusy(false);
-    $("question").focus();
+    focusApprovalOrComposer();
   }
 };
 $("connect").onclick = () => connectBroker();
@@ -805,17 +1002,15 @@ $("disconnect").onclick = async () => {
 };
 
 async function initialize() {
+  setSidebarOpen(!compactLayout.matches);
+  resizeComposer();
   updateWorkspace();
   try {
     sessionToken = (await api("/api/session")).token;
     savedSettings = await api("/api/settings");
     fillSettings();
     await loadHistory();
-    if ($("history-list").options.length > 1) {
-      const id = $("history-list").options[1].value;
-      await openConversation(id);
-      $("history-list").value = id;
-    }
+    if (conversations.length) await openConversation(conversations[0].id);
     updateWorkspace();
     if (new URL(location.href).searchParams.has("oauth_state_id")) {
       openSettings("brokers");

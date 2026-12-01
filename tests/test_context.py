@@ -4,9 +4,9 @@ from copy import deepcopy
 import pytest
 from pydantic import ValidationError
 
-from capital_compass.config import Settings
-from capital_compass.context import ContextManager, estimate_tokens, shorten
-from capital_compass.schemas import AppSettingsUpdate, ResearchRequest
+from capital_compass.configuration.config import Settings
+from capital_compass.core.schemas import AppSettingsUpdate, ResearchRequest
+from capital_compass.runtime.context_manager import ContextManager, estimate_tokens, shorten
 
 
 def saved_turn(index=1, summary="A dated report", portfolio=None):

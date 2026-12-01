@@ -3,8 +3,8 @@ from urllib.parse import urlparse
 
 import httpx
 
-from capital_compass.config import Settings
-from capital_compass.providers import is_context_error
+from capital_compass.configuration.config import Settings
+from capital_compass.integrations.providers import is_context_error
 
 
 def upstream_message(exc: httpx.HTTPError, settings: Settings) -> str:

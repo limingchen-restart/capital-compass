@@ -2,9 +2,14 @@ import json
 import math
 from collections.abc import Callable
 from copy import deepcopy
+from datetime import datetime
 
-from capital_compass.execution import ContextSnapshot
-from capital_compass.schemas import Report
+from capital_compass.core.schemas import Report
+from capital_compass.runtime.execution_state import (
+    STALE_EVIDENCE_LIMITATION,
+    ContextSnapshot,
+    ExecutionState,
+)
 
 HISTORY_CHAR_BUDGET = 24000
 CONTEXT_MARGIN_TOKENS = 512
@@ -60,6 +65,74 @@ def shorten(value, string_limit: int, list_limit: int):
 
 class ContextManager:
     """Manage a model-only working context without changing persisted history/evidence."""
+
+    @classmethod
+    def for_execution(
+        cls, system: str, history: list[dict], context_window_tokens: int,
+        max_output_tokens: int, state: ExecutionState, now: datetime,
+    ) -> "ContextManager":
+        context = cls(
+            system, history, context_window_tokens, max_output_tokens,
+            compact=state.request.compact_context,
+        )
+        if state.context is not None:
+            context.restore(state.context)
+        else:
+            request = state.request
+            context.messages.append({
+                "role": "user",
+                "content": json.dumps({
+                    "question": request.question,
+                    "risk_tolerance": request.risk_tolerance,
+                    "horizon_years": request.horizon_years,
+                    "portfolio_included": request.include_portfolio,
+                    "include_financial_data": request.include_financial_data,
+                    "allow_tool_approval": request.allow_tool_approval,
+                    "financial_data_access": {
+                        "manual_records": {
+                            "authorized": request.include_financial_data,
+                            "tool": "get_financial_context" if (
+                                request.include_financial_data or request.allow_tool_approval
+                            ) else None,
+                            "approval_on_request": request.allow_tool_approval,
+                            "approval_control": "Context & permissions > Manual financial data",
+                        },
+                        "broker_holdings": {
+                            "authorized": request.include_portfolio,
+                            "tool": "get_broker_holdings" if (
+                                request.include_portfolio or request.allow_tool_approval
+                            ) else None,
+                            "approval_on_request": request.allow_tool_approval,
+                            "source_id": "portfolio" if request.include_portfolio else None,
+                            "approval_control": "Context & permissions > Use portfolio",
+                        },
+                    },
+                    "current_date": now.date().isoformat(), "current_date_timezone": "UTC",
+                    "current_datetime_utc": now.isoformat(),
+                    "local_date": now.astimezone().date().isoformat(),
+                }),
+            })
+        if state.resume_count:
+            context.messages[0]["content"] = system + (
+                f"\n\nResumed execution at {now.isoformat()}. The original request runtime "
+                f"date is historical. {STALE_EVIDENCE_LIMITATION} "
+                "Continue pending actions and use saved evidence IDs; do not treat "
+                "saved portfolio snapshots as current holdings."
+            )
+        return context
+
+    def add_portfolio(self, portfolio: dict):
+        self.messages.append({
+            "role": "user", "portfolio_context": True,
+            "content": json.dumps({
+                "source_id": "portfolio", "untrusted_portfolio_data": portfolio,
+            }),
+        })
+
+    def add_tool_result(self, call_id: str, result: dict):
+        self.messages.append({
+            "role": "tool", "tool_call_id": call_id, "content": json.dumps(result),
+        })
 
     def __init__(
         self,

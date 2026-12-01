@@ -1,7 +1,7 @@
 import pytest
 
-from capital_compass import secure_storage
-from capital_compass.config import Settings
+from capital_compass.configuration.config import Settings
+from capital_compass.security import secure_storage
 
 
 class MemoryKeyring:

@@ -1,5 +1,6 @@
 import asyncio
 import sys
+import time
 from collections.abc import Callable, Coroutine
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
@@ -23,13 +24,16 @@ class RunControl:
         if self.cancelled.is_set():
             raise RunStopped("Stopped by user.")
 
-    def call(self, operation: Callable[[], T]) -> T:
+    def call(self, operation: Callable[[], T], *, timeout_seconds: float = 60) -> T:
         self.check()
+        started = time.monotonic()
         executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="finance-tool")
         future = executor.submit(operation)
         try:
             while not future.done():
                 self.check()
+                if time.monotonic() - started >= timeout_seconds:
+                    raise TimeoutError("Read-only tool exceeded its execution timeout.")
                 self.cancelled.wait(0.05)
             result = future.result()
             self.check()

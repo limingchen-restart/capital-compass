@@ -9,9 +9,9 @@ from azure.core.exceptions import ClientAuthenticationError
 from azure.identity import AzureCliCredential, get_bearer_token_provider
 from pydantic import ValidationError
 
-from capital_compass.cancellation import RunControl
-from capital_compass.config import Settings
-from capital_compass.schemas import ModelMetadata, ToolActions
+from capital_compass.configuration.config import Settings
+from capital_compass.core.schemas import ModelMetadata, ToolActions
+from capital_compass.runtime.cancellation import RunControl
 
 REMOTE_DISABLED_MESSAGE = (
     "Remote models are temporarily disabled while authentication is being resolved. "

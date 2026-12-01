@@ -5,7 +5,7 @@ from typing import Literal
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, DotEnvSettingsSource, SettingsConfigDict
 
-from capital_compass.schemas import ContextOptions
+from capital_compass.core.schemas import ContextOptions
 
 SECRET_FIELDS = ("remote_api_key", "plaid_secret", "tavily_api_key")
 
@@ -44,6 +44,7 @@ class Settings(BaseSettings, ContextOptions):
     remote_auth: Literal["api_key", "azure_cli"] = "api_key"
     remote_models: str = ""
     tavily_api_key: SecretStr = SecretStr("")
+    sec_user_agent: str = ""
     plaid_env: Literal["sandbox", "production"] = "sandbox"
     plaid_client_id: str = ""
     plaid_secret: SecretStr = SecretStr("")

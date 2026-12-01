@@ -4,8 +4,8 @@ import httpx
 import pytest
 from azure.core.exceptions import ClientAuthenticationError
 
-from capital_compass import providers
-from capital_compass.config import Settings
+from capital_compass.configuration.config import Settings
+from capital_compass.integrations import providers
 
 
 def settings(**kwargs):

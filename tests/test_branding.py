@@ -4,11 +4,11 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
-from capital_compass.brokers import Broker
+from capital_compass.api.web import create_app
 from capital_compass.cli import app
-from capital_compass.config import Settings
-from capital_compass.settings_store import SettingsStore
-from capital_compass.web import create_app
+from capital_compass.configuration.config import Settings
+from capital_compass.configuration.settings_store import SettingsStore
+from capital_compass.integrations.brokers import Broker
 
 
 def test_capital_compass_branding_and_cli(tmp_path):

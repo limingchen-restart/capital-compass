@@ -6,10 +6,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from threading import RLock
 
-from capital_compass.execution import ExecutionState
-from capital_compass.execution_manager import ExecutionConflict, ExecutionStateManager
-from capital_compass.schemas import ModelPreference, ResearchRequest
-from capital_compass.secure_storage import HistoryCipher, StorageProtectionError
+from capital_compass.core.schemas import ModelPreference, ResearchRequest
+from capital_compass.runtime.checkpoint_store import CheckpointStore
+from capital_compass.runtime.execution_state import ExecutionConflict, ExecutionState
+from capital_compass.security.secure_storage import HistoryCipher, StorageProtectionError
 
 __all__ = ["ConversationNotFound", "ExecutionConflict", "History"]
 
@@ -18,12 +18,13 @@ class ConversationNotFound(ValueError):
 
 
 class History:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, recover_pending: bool = True):
         self.path = path
         self.lock = RLock()
         self.initialized = False
+        self.recover_pending = recover_pending
         self.cipher: HistoryCipher | None = None
-        self.executions = ExecutionStateManager(self)
+        self.executions = CheckpointStore(self)
 
     @contextmanager
     def _db(self):
@@ -54,7 +55,7 @@ class History:
                             created_at TEXT NOT NULL)""")
                         db.execute("""CREATE TABLE IF NOT EXISTS preferences (
                             key TEXT PRIMARY KEY, value TEXT NOT NULL)""")
-                        self.executions.initialize(db)
+                        self.executions.initialize(db, recover_pending=self.recover_pending)
                     self.initialized = True
                 elif self.cipher is not None:
                     self.cipher.check_database(db)
@@ -159,11 +160,21 @@ class History:
     def append(self, conversation_id: str, request: ResearchRequest) -> int:
         now = datetime.now(UTC).isoformat()
         with self._db() as db:
+            if db.execute(
+                "SELECT 1 FROM turns t JOIN conversations c ON c.id=t.conversation_id "
+                "WHERE t.conversation_id=? AND t.status='waiting_approval' "
+                "AND t.id>c.context_after_turn", (conversation_id,),
+            ).fetchone():
+                raise ExecutionConflict("Approve, deny or stop the pending tool before sending a message.")
             cursor = db.execute(
                 "INSERT INTO turns(conversation_id,request_json,status,created_at) VALUES(?,?,'pending',?)",
                 (conversation_id, "", now),
             )
-            db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now, conversation_id))
+            db.execute(
+                "UPDATE conversations SET model=?,updated_at=? WHERE id=?",
+                (self.encode(request.model, f"conversations:{conversation_id}:model"),
+                 now, conversation_id),
+            )
             if cursor.lastrowid is None:
                 raise sqlite3.DatabaseError("Could not identify the saved message.")
             db.execute(

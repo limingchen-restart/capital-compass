@@ -1,8 +1,8 @@
 import httpx
 import pytest
 
-from capital_compass.config import Settings
-from capital_compass.errors import upstream_message
+from capital_compass.configuration.config import Settings
+from capital_compass.core.errors import upstream_message
 
 
 @pytest.mark.parametrize("exception", [httpx.ReadTimeout, httpx.ConnectTimeout])

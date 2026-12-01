@@ -5,11 +5,11 @@ from datetime import UTC, datetime
 import pytest
 from fastapi.testclient import TestClient
 
-from capital_compass import brokers
-from capital_compass.config import Settings
-from capital_compass.history import History
-from capital_compass.schemas import ModelMetadata, ModelPreference
-from capital_compass.web import create_app
+from capital_compass.api.web import create_app
+from capital_compass.configuration.config import Settings
+from capital_compass.core.schemas import ModelMetadata, ModelPreference
+from capital_compass.data.history import History
+from capital_compass.integrations import brokers
 
 
 def test_model_choice_survives_restart_without_chat(tmp_path):

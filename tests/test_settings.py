@@ -7,11 +7,12 @@ import pytest
 from fastapi.testclient import TestClient
 from keyring.errors import KeyringError
 
-from capital_compass import settings_store, web
-from capital_compass.config import Settings
-from capital_compass.history import History
-from capital_compass.schemas import AppSettingsUpdate, ModelMetadata
-from capital_compass.settings_store import SettingsStore, load_runtime_settings
+from capital_compass.api import web
+from capital_compass.configuration import settings_store
+from capital_compass.configuration.config import Settings
+from capital_compass.configuration.settings_store import SettingsStore, load_runtime_settings
+from capital_compass.core.schemas import AppSettingsUpdate, ModelMetadata
+from capital_compass.data.history import History
 
 
 @pytest.fixture

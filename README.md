@@ -3,7 +3,7 @@
 An extensible Python agent for investment research, portfolio management, and
 financial workflows.
 
-Python investment-research harness with a local web UI and CLI. It can research
+Python personal-finance agent with a local web UI and CLI. It can research
 stocks, ETFs, mutual funds and index benchmarks and produce **consider-buy,
 consider-sell, hold or research** suggestions. It cannot place orders. Suggestions
 are model-generated research, not validated personalized financial advice.
@@ -34,15 +34,151 @@ In particular, Yahoo automated access/commercial data reuse and the LGPL
 runtime dependency require review before distributing a commercial or bundled
 product. Confirm contributor rights and any employer approvals before publishing.
 
-## Roadmap
+## Personal-finance architecture
 
-The current release is **read-only**. These are planned capabilities, not
-implemented features:
+The Python implementation follows the personal-finance architecture with a
+lightweight, skill-driven runtime rather than introducing a new framework.
+Local Ollama and existing read-only Plaid support are retained.
 
-* Trading with explicit user approval, broker permissions and execution safeguards.
-* Downloading broker tax documents and generating source-linked summaries.
+Source is grouped into `api`, `configuration`, `core`, `data`, `integrations`,
+`runtime`, `security` and `services` packages; browser assets remain in `static`.
+See [the implementation map](ARCHITECTURE.md#implementation-map) for the layout.
+The runtime separates `AgentOrchestrator`, `Planner`, `ToolExecutor`,
+`SkillManager`, `ContextManager`, `CheckpointStore` and `ExecutionState`.
+Finance-specific operations live in services rather than in the runtime.
+Version-1 execution checkpoints remain compatible; no database migration is required.
+The installed CLI remains unchanged. For direct Uvicorn usage, the application
+factory is `capital_compass.api.web:create_app`.
 
-Tax summaries would assist document review, not replace professional tax advice.
+* Six progressively loaded, versioned skills: financial profile, portfolio
+  analysis, investment research, buy/sell advisor, retirement planning and news.
+* Typed tools for manual records, historical prices, Yahoo fundamentals/statements,
+  company news, official SEC filings/company facts and public FRED observations.
+* Deterministic Decimal calculations for allocation, gains, net worth, retirement
+  and withdrawals, lot-specific illustrative US tax estimates, DCF sensitivity,
+  price performance/risk and dated cash-flow XIRR.
+* Bounded read execution with timeouts, transient HTTP retries and parallel reads.
+  `execute_read_plan` validates IDs, permissions and an acyclic dependency graph.
+  Arguments are explicit; result-dependent inputs require another model iteration.
+* Clarification turns are saved and displayed in chat. Reply to continue with fresh
+  evidence. Completed skill reports separate cited facts, analysis, assumptions,
+  recommendation, alternatives, risks, confidence and data dates.
+* Approved data reads are discoverable before loading a skill:
+  `get_financial_context` reads saved profile, goals and manual holding lots;
+  `get_broker_holdings` reads the approved broker snapshot without fetching it twice.
+  Specialized calculations still require loading the relevant skill. The runtime
+  rejects premature financial clarification when approved manual data has not
+  been checked, and sends retrieval instructions back to the LLM.
+* Independent encrypted financial records, immutable recommendation/evidence
+  snapshots, separately recorded decision outcomes and opt-in monitoring reports.
+
+### Financial workspace
+
+Open **Financial workspace** in the sidebar. Edit the JSON financial snapshot and
+confirm it before saving. **View record schema** shows all supported fields.
+To let the LLM retrieve these records, approve **Context & permissions > Manual
+financial data** before sending the message. Approve **Use portfolio** separately
+for linked broker holdings. Merely asking the LLM to "call the tools" does not
+change these permissions. Financial goals must be saved here or supplied by you;
+broker and public-market tools cannot discover them. Failed reads or genuinely
+missing records may still require a clarification.
+Money accepts decimal strings (at most 24 digits, eight fractional digits).
+Use dated account cash balances, assets, liabilities, independent goals, remaining
+acquisition lots and a separate transaction journal. Unknown cost basis is `null`,
+never zero. Records reference account IDs; duplicate IDs and future/inconsistent
+dates are rejected. Revision checks prevent silently overwriting another editor.
+
+Example initial snapshot (illustrative, not your financial data):
+
+```json
+{
+  "as_of": "2026-01-01",
+  "profile": {
+    "currency": "USD", "monthly_income": "5000", "monthly_expenses": "3000",
+    "jurisdiction": "US", "filing_status": "single", "risk_tolerance": "medium",
+    "effective_date": "2026-01-01"
+  },
+  "accounts": [
+    {"id": "manual-brokerage", "name": "Brokerage", "type": "taxable",
+     "cash": "1000", "effective_date": "2026-01-01"}
+  ],
+  "lots": [
+    {"id": "lot-1", "account_id": "manual-brokerage", "symbol": "VTI",
+     "acquisition_date": "2025-01-01", "quantity": "10", "cost_per_share": null}
+  ],
+  "assets": [], "liabilities": [], "transactions": [], "goals": []
+}
+```
+
+CSV import replaces **all manual open lots**, atomically, after confirmation.
+Create accounts first; other financial records are preserved. Required headers:
+
+```csv
+id,account_id,symbol,acquisition_date,quantity,cost_per_share
+lot-1,manual-brokerage,VTI,2025-01-01,10,
+```
+
+The portfolio dashboard retrieves Yahoo historical closes and calculates weights,
+cash, unrealized gains and net worth. Different currencies fail explicitly because
+FX conversion is not implemented. Do not duplicate account cash under assets or
+merge manual holdings with overlapping broker holdings. Transactions are historical
+records, not automatically replayed into lots: reconcile splits, dividends, sales,
+transfers and remaining quantities yourself before confirming a snapshot.
+
+Enable **Manual financial data** in the composer to authorize retrieval for that
+turn. **Use portfolio** remains the separate broker-holdings permission. Earlier
+reports may contain personal information even when these boxes are off; use
+**Clear context** to exclude earlier turns. The LLM has no financial write or
+trade tools. To update records, use the confirmed editor/import API.
+
+### Monitoring and decision journal
+
+Monitoring is disabled by default. Save a watchlist with optional `above`, `below`,
+`change_percent`, `earnings` and `news` controls; enable scheduled checks explicitly.
+Intervals range from 15 minutes to seven days. The scheduler runs **only while the
+local server is running**; it is not an installed Windows service. Checks run within
+15 seconds after a due time. **Run saved checks now** performs a one-off check even
+when scheduling is disabled.
+
+Price crossings, changes since the previous check, estimated earnings within seven
+days and newly observed news links produce journal events. Persistent state suppresses
+repeated price/earnings events across restarts. First news checks establish a baseline.
+Opt-in portfolio reviews report allocation/concentration, monthly surplus and upcoming
+goals. A 25% position threshold flags a review, not a personalized allocation target.
+Stale quotes suppress price alerts; unavailable data yields explicit failed/partial
+reports. These are historical-close checks, not real-time notifications. Review the
+journal in the workspace; there are no email/push notifications.
+
+Every completed analysis saves its original evidence snapshot in the financial decision
+journal. Use its recommendation ID to record an observed outcome separately; original
+advice/evidence is never rewritten. The UI retrieves the latest 20 entries per category.
+Financial records and journal entries are independent of chat deletion and have no
+automatic expiration. CLI results are journaled too, but CLI runs still have no
+resumable execution checkpoints.
+
+### Public data configuration
+
+Set `SEC_USER_AGENT` in non-secret configuration to an application name and your real
+contact email, as required by SEC fair-access policy. SEC requests are serialized at
+no more than five per second. The adapter returns recent filing references and selected
+reported XBRL company facts with filing dates/units; filing references are not a claim
+that the full filing text was reviewed. Missing company/fund metrics stay unknown.
+FRED uses a fixed public-series allowlist and public CSV exports; no new API key is
+required. Retrieval time is not a fundamentals reporting date.
+
+ETF look-through, automated corporate-action reconciliation, foreign-exchange
+conversion, probabilistic retirement simulations and non-US tax models are not
+implemented. DCF is an assumption-based sensitivity calculation; XIRR can have
+multiple roots. Verify provider terms and suitability before relying on results.
+
+## Out of scope
+
+The application remains **read-only** with respect to financial institutions:
+
+* No trading, money movement or autonomous execution.
+* No tax filing or tax-document download workflow.
+
+Illustrative tax estimates assist decision support, not professional tax advice.
 
 ## Run on Windows
 
@@ -81,8 +217,19 @@ when upgrading.
 
 ### Workspace and Settings
 
-The main panel is for chat and research tasks. Use **Conversation history** at
-the top to reopen a chat, **New chat** for a fresh context, and **Settings** for:
+The workspace uses a compact, dark, Copilot-inspired chat layout. The sidebar
+contains searchable **Recent chats**, **New chat** for a fresh context,
+**Financial workspace**, and **Settings**. Toggle navigation from the chat header;
+on small screens it opens as a dismissible drawer.
+
+The composer grows with your message. Its model button opens **Settings > Models**;
+saving a model changes the next message, including in an existing local chat.
+Expand **Context & permissions** to opt into portfolio data, manual financial
+records, web search, or compact context. The control shows how many options are
+enabled; changing these options does not erase financial data in earlier messages.
+**Clear context** and **Delete chat** remain in the chat header.
+
+Use **Settings** for:
 
 * **Models:** local Ollama endpoint, model discovery
   and default model. Discovery uses unsaved connection details.
@@ -120,7 +267,8 @@ remove those values and save secrets through Settings. Process environment
 variables remain supported for session-only credentials. Once settings are saved, the saved options
 and credentials override their corresponding environment values for both web
 and CLI; later `.env` edits will not replace those overrides. Change them in
-Settings instead. Changing the default model does not change an existing chat.
+Settings instead. Changing the selected model applies to the next new message,
+including in an existing local chat; saved executions still resume with their original model.
 Saving settings is blocked while a research reply is running. History location,
 server options and other infrastructure-only values remain environment/CLI
 configuration.
@@ -409,6 +557,31 @@ Older checkpoints receive an adoption plan without fabricated past records.
 Open **Execution state and plans** below a saved reply to inspect these records.
 
 Failed or interrupted turns with recoverable work show **Resume execution**.
+Protected tool calls in browser chats now pause with **Approve**, **Deny**, and
+**Stop execution** controls showing the exact tool, arguments, and data scope.
+Private manual-record/journal reads, broker holdings, and Tavily search need approval;
+public market reads and calculations using supplied inputs do not. A read plan is
+approved as one complete call before any of its steps execute. Denial is returned to
+the LLM for replanning; identical denied calls are not prompted again in that run.
+Approval never authorizes future calls. Optional Context & permissions checkboxes
+instead preapprove the corresponding source for the whole message.
+
+Waiting approvals are encrypted checkpoints, not blocked server workers, and survive
+restart. Decisions are bound to the turn and approval ID; stale or repeated decisions
+are rejected. Approve/deny continues the original model, pending-tool cursor and step
+budget without another planning round just to dispatch the saved call. Finish or stop
+a waiting approval before sending another message in that chat. Clearing context
+expires its approval; deleting the chat removes it.
+
+`/api/chat` defaults to `allow_tool_approval=true`. Set it to `false` for the previous
+preapproval-only behavior. Approvals use
+`POST /api/conversations/{conversation_id}/turns/{turn_id}/approval` with
+`{"approval_id": "...", "approved": true}` (or `false`) and the session token.
+CLI users can opt into interactive prompts with `research --tool-approval`; those
+checkpoints are in memory only. Noninteractive CLI and `/api/research` retain explicit
+permission flags; `/api/research` rejects dynamic approval mode because it has no
+persisted chat in which to make a decision.
+
 Resume continues the **same turn and run ID**, with its original model, endpoint,
 permissions, context/output limits, broker environment, and step budget. Current
 credentials and model capability checks still apply. The resume request does not
@@ -446,8 +619,15 @@ Authenticated API endpoints:
   recoverable turn with no request body and returns the ordinary chat result.
   Ineligible or concurrently running executions return HTTP 409.
 
-Provider and model are fixed for each conversation. Start a new chat to switch,
-so local history cannot silently move to a remote provider. Remote consent covers
+You can switch local models in **Settings > Models** without starting a new chat.
+The saved selection applies to the next message in any local chat, preserving
+earlier history and each turn's original model. A conversation records the model
+used for its most recent new message. Resuming an interrupted execution still uses that execution's
+original model, not the newly selected one. Wait for an active reply to finish
+before saving a change.
+
+The provider remains fixed for each conversation. Start a new chat to change
+providers, so local history cannot silently move to a remote provider. Remote consent covers
 the conversation context, including financial details in earlier messages,
 reports and portfolio snapshots. Turning **Use portfolio** off
 prevents a fresh broker fetch, but does not erase past context; start a new chat
@@ -489,9 +669,10 @@ mean Ollama was previously allocating that much context; larger allocations use
 more memory. Only explicit context-size HTTP 400/413 errors trigger one smaller
 context retry. Other 400s are not retried as context errors.
 
-The default provider and model ID are saved when you click **Save settings**, even before a
-message is sent, and reused for **New chat**. Existing conversations still keep
-their original provider/model. If upgrading with no saved default, the latest
+The selected provider and model ID are saved when you click **Save settings**, even before a
+message is sent, and reused for existing local chats and **New chat**. Reloading or
+reopening a local chat retains this selection. Saved remote conversations remain
+read-only and are not switched to a local provider. If upgrading with no saved selection, the latest
 conversation provides the initial default.
 
 Saved broker connections and institution names appear on reload. Tokens and
@@ -534,8 +715,8 @@ uses the converted messages rather than assuming native-tool message overhead.
 For older native runs, the Activity log announces the switch. Successful results record
 `tool_protocol` (`native` or `json`). Invalid JSON action envelopes get one repair
 attempt, then fail explicitly instead of repeating eight identical prompts.
-The final model step advertises only `submit_report` if market research has
-already been attempted. All recovery stays within the configured step limit;
+The final model step advertises only `submit_report` after a market attempt or
+successful evidence for a non-market financial skill. All recovery stays within the configured step limit;
 step-limit errors include tool-call, report-attempt, and evidence-source counts.
 
 A `POST /api/chat` HTTP 400 in the app's access log is not enough to diagnose the

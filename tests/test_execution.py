@@ -9,18 +9,19 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from capital_compass import agent
-from capital_compass.config import Settings
-from capital_compass.context import ContextManager
-from capital_compass.execution import (
+from capital_compass.api.web import create_app
+from capital_compass.configuration.config import Settings
+from capital_compass.core.schemas import ResearchRequest
+from capital_compass.data.history import ExecutionConflict, History
+from capital_compass.runtime import agent_orchestrator as agent
+from capital_compass.runtime import planner, tool_executor
+from capital_compass.runtime.context_manager import ContextManager
+from capital_compass.runtime.execution_state import (
     STALE_EVIDENCE_LIMITATION,
     ExecutionConfig,
     ExecutionError,
     ExecutionState,
 )
-from capital_compass.history import ExecutionConflict, History
-from capital_compass.schemas import ResearchRequest
-from capital_compass.web import create_app
 
 
 def action(name, arguments, call_id="call1"):
@@ -80,7 +81,7 @@ def fake_provider(monkeypatch, responses, seen=None):
                 raise response
             return response
 
-    monkeypatch.setattr(agent, "Provider", FakeProvider)
+    monkeypatch.setattr(planner, "Provider", FakeProvider)
 
 
 def timeout():
@@ -137,7 +138,7 @@ def test_context_snapshot_restores_history_pair_references_and_rejects_bad_indic
 def test_response_checkpoint_resumes_tools_without_another_model_call(monkeypatch, tmp_path):
     saved = []
     fake_provider(monkeypatch, iter([action("yahoo_quote", {"symbol": "VTI"})]))
-    monkeypatch.setattr(agent.tools, "quote", lambda *args: pytest.fail("Not yet dispatched"))
+    monkeypatch.setattr(tool_executor.tools, "quote", lambda *args: pytest.fail("Not yet dispatched"))
 
     def interrupt(state):
         saved.append(state.model_copy(deep=True))
@@ -145,20 +146,20 @@ def test_response_checkpoint_resumes_tools_without_another_model_call(monkeypatc
             raise RuntimeError("Simulated crash after response commit")
 
     with pytest.raises(RuntimeError, match="Simulated crash"):
-        agent.Agent(settings(tmp_path)).run(body(), checkpoint=interrupt)
+        agent.AgentOrchestrator(settings(tmp_path)).run(body(), checkpoint=interrupt)
     state = ExecutionState.model_validate_json(saved[-1].model_dump_json())
     assert state.phase == "tools"
     assert state.steps_used == 1
     assert state.next_tool_index == 0
     quotes = []
     monkeypatch.setattr(
-        agent.tools,
+        tool_executor.tools,
         "quote",
         lambda symbol: quotes.append(symbol) or {"symbol": symbol, "close": 100},
     )
     seen = []
     fake_provider(monkeypatch, iter([action("submit_report", report())]), seen)
-    result = agent.Agent(settings(tmp_path, steps=20)).run(body(), resume=state)
+    result = agent.AgentOrchestrator(settings(tmp_path, steps=20)).run(body(), resume=state)
     assert quotes == ["VTI"]
     assert len(seen) == 1
     assert seen[0][2] == 4
@@ -180,9 +181,9 @@ def test_multi_tool_resume_skips_checkpointed_results_and_keeps_source_ids(monke
             raise RuntimeError("Simulated interrupted read-only tool")
         return {"symbol": symbol, "close": 100, "price_as_of": "2026-11-06"}
 
-    monkeypatch.setattr(agent.tools, "quote", quote)
+    monkeypatch.setattr(tool_executor.tools, "quote", quote)
     with pytest.raises(RuntimeError, match="interrupted"):
-        agent.Agent(settings(tmp_path)).run(
+        agent.AgentOrchestrator(settings(tmp_path)).run(
             body(), checkpoint=lambda state: saved.append(state.model_copy(deep=True))
         )
     state = saved[-1]
@@ -190,13 +191,13 @@ def test_multi_tool_resume_skips_checkpointed_results_and_keeps_source_ids(monke
     assert set(state.evidence) == {"s1_1"}
     assert state.tool_call_count == 1
     monkeypatch.setattr(
-        agent.tools,
+        tool_executor.tools,
         "quote",
         lambda symbol: quotes.append(symbol) or {"symbol": symbol, "close": 50},
     )
     fake_provider(monkeypatch, iter([action("submit_report", report(("s1_1", "s1_2")))]))
     resumed = []
-    result = agent.Agent(settings(tmp_path)).run(
+    result = agent.AgentOrchestrator(settings(tmp_path)).run(
         body(), resume=state,
         checkpoint=lambda state: resumed.append(state.model_copy(deep=True)),
     )
@@ -216,19 +217,19 @@ def test_failed_model_call_consumes_budget_and_saved_evidence_is_not_refetched(
 ):
     saved = []
     fake_provider(monkeypatch, iter([action("yahoo_quote", {"symbol": "VTI"}), timeout()]))
-    monkeypatch.setattr(agent.tools, "quote", lambda symbol: {"symbol": symbol, "close": 100})
+    monkeypatch.setattr(tool_executor.tools, "quote", lambda symbol: {"symbol": symbol, "close": 100})
     with pytest.raises(httpx.ReadTimeout):
-        agent.Agent(settings(tmp_path)).run(
+        agent.AgentOrchestrator(settings(tmp_path)).run(
             body(), checkpoint=lambda state: saved.append(state.model_copy(deep=True))
         )
     state = saved[-1]
     assert state.phase == "model_pending"
     assert state.steps_used == 2
     assert set(state.evidence) == {"s1_1"}
-    monkeypatch.setattr(agent.tools, "quote", lambda *args: pytest.fail("Evidence refetched"))
+    monkeypatch.setattr(tool_executor.tools, "quote", lambda *args: pytest.fail("Evidence refetched"))
     seen = []
     fake_provider(monkeypatch, iter([action("submit_report", report())]), seen)
-    result = agent.Agent(settings(tmp_path, steps=20)).run(body(), resume=state)
+    result = agent.AgentOrchestrator(settings(tmp_path, steps=20)).run(body(), resume=state)
     assert result["execution"]["steps_used"] == 3
     assert result["execution"]["max_steps"] == 4
     assert "Resumed execution at" in seen[0][0][0]["content"]
@@ -238,7 +239,7 @@ def test_failed_model_call_consumes_budget_and_saved_evidence_is_not_refetched(
 def test_restart_api_resume_same_turn_and_persisted_status(monkeypatch, tmp_path):
     config = settings(tmp_path)
     fake_provider(monkeypatch, iter([action("yahoo_quote", {"symbol": "VTI"}), timeout()]))
-    monkeypatch.setattr(agent.tools, "quote", lambda symbol: {"symbol": symbol, "close": 100})
+    monkeypatch.setattr(tool_executor.tools, "quote", lambda symbol: {"symbol": symbol, "close": 100})
     with TestClient(create_app(config), base_url="http://localhost") as client:
         headers = {"X-Session-Token": client.get("/api/session").json()["token"]}
         conversation = client.post(
@@ -256,7 +257,7 @@ def test_restart_api_resume_same_turn_and_persisted_status(monkeypatch, tmp_path
         assert "messages" not in json.dumps(turn["execution"])
         assert client.get(f"/api/conversations/{cid}/turns/{tid}/execution").status_code == 403
     fake_provider(monkeypatch, iter([action("submit_report", report())]))
-    monkeypatch.setattr(agent.tools, "quote", lambda *args: pytest.fail("Already checkpointed"))
+    monkeypatch.setattr(tool_executor.tools, "quote", lambda *args: pytest.fail("Already checkpointed"))
     with TestClient(create_app(config), base_url="http://localhost") as client:
         headers = {"X-Session-Token": client.get("/api/session").json()["token"]}
         path = f"/api/conversations/{cid}/turns/{tid}/resume"
@@ -288,7 +289,7 @@ def test_crash_recovery_marks_pending_checkpoint_interrupted_and_delete_cascades
     tid = store.append(conversation["id"], body())
     fake_provider(monkeypatch, iter([timeout()]))
     with pytest.raises(httpx.ReadTimeout):
-        agent.Agent(config).run(body(), checkpoint=lambda state: store.save_execution(tid, state))
+        agent.AgentOrchestrator(config).run(body(), checkpoint=lambda state: store.save_execution(tid, state))
     restarted = History(config.history_db_path)
     turn = restarted.get(conversation["id"])["turns"][0]
     assert turn["status"] == "interrupted"
@@ -306,7 +307,7 @@ def test_stopped_completed_and_budget_exhausted_cannot_resume(monkeypatch, tmp_p
     tid = store.append(cid, body())
     fake_provider(monkeypatch, iter([timeout()]))
     with pytest.raises(httpx.ReadTimeout):
-        agent.Agent(config).run(body(), checkpoint=lambda state: store.save_execution(tid, state))
+        agent.AgentOrchestrator(config).run(body(), checkpoint=lambda state: store.save_execution(tid, state))
     if final_status == "stopped":
         store.stop_execution(tid)
     elif final_status == "completed":
@@ -334,7 +335,7 @@ def test_checkpoint_storage_failure_aborts_before_model_dispatch(monkeypatch, tm
         raise sqlite3.OperationalError("disk unavailable")
 
     with pytest.raises(sqlite3.Error):
-        agent.Agent(settings(tmp_path)).run(body(), checkpoint=fail)
+        agent.AgentOrchestrator(settings(tmp_path)).run(body(), checkpoint=fail)
 
 
 def test_invalid_endpoint_is_rejected_before_it_can_enter_a_checkpoint(monkeypatch, tmp_path):
@@ -343,7 +344,7 @@ def test_invalid_endpoint_is_rejected_before_it_can_enter_a_checkpoint(monkeypat
         update={"ollama_base_url": "http://private:secret@localhost:11434/v1"}
     )
     with pytest.raises(ValueError, match="no credentials"):
-        agent.Agent(config).run(
+        agent.AgentOrchestrator(config).run(
             body(), checkpoint=lambda state: saved.append(state.model_copy(deep=True))
         )
     assert saved == []
@@ -354,14 +355,14 @@ def test_tool_checkpoint_write_failure_does_not_dispatch_another_model_step(
 ):
     seen = []
     fake_provider(monkeypatch, iter([action("yahoo_quote", {"symbol": "VTI"})]), seen)
-    monkeypatch.setattr(agent.tools, "quote", lambda symbol: {"close": 100})
+    monkeypatch.setattr(tool_executor.tools, "quote", lambda symbol: {"close": 100})
 
     def fail_after_result(state):
         if state.evidence:
             raise sqlite3.OperationalError("disk unavailable")
 
     with pytest.raises(sqlite3.Error):
-        agent.Agent(settings(tmp_path)).run(body(), checkpoint=fail_after_result)
+        agent.AgentOrchestrator(settings(tmp_path)).run(body(), checkpoint=fail_after_result)
     assert len(seen) == 1
 
 
@@ -371,14 +372,14 @@ def test_completed_checkpoint_recovers_result_without_reexecuting_model(monkeypa
         monkeypatch,
         iter([action("yahoo_quote", {"symbol": "VTI"}), action("submit_report", report())]),
     )
-    monkeypatch.setattr(agent.tools, "quote", lambda symbol: {"close": 100})
-    original = agent.Agent(settings(tmp_path)).run(
+    monkeypatch.setattr(tool_executor.tools, "quote", lambda symbol: {"close": 100})
+    original = agent.AgentOrchestrator(settings(tmp_path)).run(
         body(), checkpoint=lambda state: saved.append(state.model_copy(deep=True))
     )
     completed = saved[-1]
     assert completed.phase == "completed"
     fake_provider(monkeypatch, iter([]))
-    recovered = agent.Agent(settings(tmp_path)).run(body(), resume=completed)
+    recovered = agent.AgentOrchestrator(settings(tmp_path)).run(body(), resume=completed)
     assert recovered["run_id"] == original["run_id"]
     assert recovered["execution"]["resume_count"] == 1
     assert STALE_EVIDENCE_LIMITATION in recovered["report"]["limitations"]
@@ -390,23 +391,23 @@ def test_json_protocol_and_its_repair_counter_survive_resume(monkeypatch, tmp_pa
     fake_provider(
         monkeypatch,
         iter([
-            agent.ToolProtocolError("Return JSON actions"),
+            planner.ToolProtocolError("Return JSON actions"),
             timeout(),
         ]),
         seen,
     )
     with pytest.raises(httpx.ReadTimeout):
-        agent.Agent(settings(tmp_path, steps=6)).run(
+        agent.AgentOrchestrator(settings(tmp_path, steps=6)).run(
             body(), checkpoint=lambda state: saved.append(state.model_copy(deep=True))
         )
     state = saved[-1]
     assert state.structured_tools
     assert state.protocol_errors == 1
     assert state.steps_used == 2
-    fake_provider(monkeypatch, iter([agent.ToolProtocolError("Still invalid")]), seen)
+    fake_provider(monkeypatch, iter([planner.ToolProtocolError("Still invalid")]), seen)
     resumed = []
     with pytest.raises(ValueError, match="could not produce tool actions"):
-        agent.Agent(settings(tmp_path)).run(
+        agent.AgentOrchestrator(settings(tmp_path)).run(
             body(), resume=state, checkpoint=lambda state: resumed.append(state.model_copy(deep=True))
         )
     assert seen[-1][1] is True
@@ -426,19 +427,76 @@ def test_resume_reuses_portfolio_without_fetching_it_again(monkeypatch, tmp_path
             calls.append("portfolio")
             return {"holdings": [{"symbol": "VTI", "value": 100}], "retrieved_at": "2026-11-06"}
 
-    monkeypatch.setattr(agent, "Broker", Broker)
+    monkeypatch.setattr(tool_executor, "Broker", Broker)
     request = body().model_copy(update={"include_portfolio": True})
     fake_provider(monkeypatch, iter([action("yahoo_quote", {"symbol": "VTI"}), timeout()]))
-    monkeypatch.setattr(agent.tools, "quote", lambda symbol: {"close": 100})
+    monkeypatch.setattr(tool_executor.tools, "quote", lambda symbol: {"close": 100})
     with pytest.raises(httpx.ReadTimeout):
-        agent.Agent(settings(tmp_path)).run(
+        agent.AgentOrchestrator(settings(tmp_path)).run(
             request, checkpoint=lambda state: saved.append(state.model_copy(deep=True))
         )
     fake_provider(monkeypatch, iter([action("submit_report", report())]))
-    result = agent.Agent(settings(tmp_path)).run(request, resume=saved[-1])
+    result = agent.AgentOrchestrator(settings(tmp_path)).run(request, resume=saved[-1])
     assert calls == ["portfolio"]
     assert result["evidence"]["portfolio"]["data"]["retrieved_at"] == "2026-11-06"
     assert STALE_EVIDENCE_LIMITATION in result["report"]["limitations"]
+
+
+def test_resume_keeps_original_model_after_switching_models(monkeypatch, tmp_path):
+    config = settings(tmp_path)
+    original = body().model_copy(update={"model": "deepseek-r1:14b"})
+    fake_provider(
+        monkeypatch,
+        iter([
+            timeout(),
+            action("yahoo_quote", {"symbol": "VTI"}),
+            action("submit_report", report()),
+            action("yahoo_quote", {"symbol": "VTI"}),
+            action("submit_report", report(("s2_1",))),
+        ]),
+    )
+    models = []
+    complete = planner.Provider.complete
+
+    def record_model(self, model, *args, **kwargs):
+        models.append(model)
+        return complete(self, model, *args, **kwargs)
+
+    monkeypatch.setattr(planner.Provider, "complete", record_model)
+    monkeypatch.setattr(tool_executor.tools, "quote", lambda symbol: {"close": 100})
+    with TestClient(create_app(config), base_url="http://localhost") as client:
+        headers = {"X-Session-Token": client.get("/api/session").json()["token"]}
+        cid = client.post(
+            "/api/conversations", headers=headers, json=original.model_dump()
+        ).json()["id"]
+        path = f"/api/conversations/{cid}"
+        assert client.post(
+            "/api/chat", headers=headers,
+            json={**original.model_dump(), "conversation_id": cid},
+        ).status_code == 502
+        interrupted = client.get(path, headers=headers).json()["turns"][0]
+        assert interrupted["execution"]["can_resume"]
+        assert client.put(
+            "/api/settings", headers=headers, json={"model": "qwen3:4b"}
+        ).status_code == 200
+        assert client.post(
+            "/api/chat", headers=headers,
+            json={**original.model_dump(), "model": "qwen3:4b", "conversation_id": cid},
+        ).status_code == 200
+        assert client.post(
+            f"{path}/turns/{interrupted['id']}/resume", headers=headers,
+        ).status_code == 200
+        saved = client.get(path, headers=headers).json()
+        assert len(saved["turns"]) == 2
+        assert saved["model"] == "qwen3:4b"
+        assert saved["turns"][0]["request"]["model"] == "deepseek-r1:14b"
+        assert saved["turns"][0]["status"] == "completed"
+        assert saved["turns"][0]["result"]["run_id"] == interrupted["execution"]["run_id"]
+        assert saved["turns"][1]["request"]["model"] == "qwen3:4b"
+        assert client.get("/api/settings", headers=headers).json()["model"]["model"] == "qwen3:4b"
+    assert models == [
+        "deepseek-r1:14b", "qwen3:4b", "qwen3:4b", "deepseek-r1:14b", "deepseek-r1:14b",
+    ]
 
 
 def test_resume_is_serialized_and_stop_remains_durable_after_worker_error(monkeypatch, tmp_path):
@@ -468,7 +526,7 @@ def test_resume_is_serialized_and_stop_remains_durable_after_worker_error(monkey
                 assert release.wait(5)
                 raise timeout()
 
-        monkeypatch.setattr(agent, "Provider", BlockingProvider)
+        monkeypatch.setattr(planner, "Provider", BlockingProvider)
         path = f"/api/conversations/{cid}/turns/{tid}/resume"
         with ThreadPoolExecutor(max_workers=1) as pool:
             running = pool.submit(client.post, path, headers=headers)
@@ -501,7 +559,7 @@ def test_final_step_pending_actions_can_finish_but_no_extra_model_step_is_grante
     fake_provider(monkeypatch, iter([action("yahoo_quote", {"symbol": "VTI"}), action(
         "submit_report", report()
     )]))
-    monkeypatch.setattr(agent.tools, "quote", lambda symbol: {"close": 100})
+    monkeypatch.setattr(tool_executor.tools, "quote", lambda symbol: {"close": 100})
 
     def interrupt(state):
         saved.append(state.model_copy(deep=True))
@@ -509,12 +567,12 @@ def test_final_step_pending_actions_can_finish_but_no_extra_model_step_is_grante
             raise RuntimeError("Crash with final report action pending")
 
     with pytest.raises(RuntimeError):
-        agent.Agent(settings(tmp_path, steps=2)).run(body(), checkpoint=interrupt)
+        agent.AgentOrchestrator(settings(tmp_path, steps=2)).run(body(), checkpoint=interrupt)
     state = saved[-1]
     assert state.steps_used == 2
     assert state.resumable
     fake_provider(monkeypatch, iter([]))
-    result = agent.Agent(settings(tmp_path)).run(body(), resume=state)
+    result = agent.AgentOrchestrator(settings(tmp_path)).run(body(), resume=state)
     assert result["execution"]["steps_used"] == 2
     assert result["execution"]["max_steps"] == 2
 
@@ -527,7 +585,7 @@ def test_stopped_checkpoint_cannot_be_overwritten_by_late_saves(monkeypatch, tmp
     saved = []
     fake_provider(monkeypatch, iter([timeout()]))
     with pytest.raises(httpx.ReadTimeout):
-        agent.Agent(config).run(
+        agent.AgentOrchestrator(config).run(
             body(), checkpoint=lambda state: (
                 saved.append(state.model_copy(deep=True)), store.save_execution(tid, state)
             )
@@ -547,7 +605,7 @@ def test_incompatible_checkpoint_version_fails_without_exposing_private_payload(
     tid = store.append(cid, body())
     fake_provider(monkeypatch, iter([timeout()]))
     with pytest.raises(httpx.ReadTimeout):
-        agent.Agent(config).run(body(), checkpoint=lambda state: store.save_execution(tid, state))
+        agent.AgentOrchestrator(config).run(body(), checkpoint=lambda state: store.save_execution(tid, state))
     store.finish(tid, error="Interrupted")
     with sqlite3.connect(config.history_db_path) as db:
         row = db.execute("SELECT state_json FROM executions WHERE turn_id=?", (tid,)).fetchone()
@@ -584,7 +642,7 @@ def test_plan_versions_and_model_tool_records_follow_actual_dispatch(monkeypatch
         action("yahoo_quote", {"symbol": "VTI"}),
         action("submit_report", report(("s2_1",))),
     ]))
-    monkeypatch.setattr(agent.tools, "quote", lambda symbol: {"symbol": symbol, "close": 100})
+    monkeypatch.setattr(tool_executor.tools, "quote", lambda symbol: {"symbol": symbol, "close": 100})
     config = settings(tmp_path, steps=3)
     legacy = ExecutionState(
         request=body(),
@@ -592,7 +650,7 @@ def test_plan_versions_and_model_tool_records_follow_actual_dispatch(monkeypatch
             field: getattr(config, field) for field in ExecutionConfig.model_fields
         }),
     )
-    result = agent.Agent(config).run(
+    result = agent.AgentOrchestrator(config).run(
         body(), resume=legacy, checkpoint=lambda state: saved.append(state.model_copy(deep=True))
     )
     state = saved[-1]
@@ -632,11 +690,11 @@ def test_context_retry_records_distinct_attempts_without_spending_another_iterat
         rejection, action("yahoo_quote", {"symbol": "VTI"}),
         action("submit_report", report()),
     ]))
-    monkeypatch.setattr(agent.tools, "quote", lambda symbol: {"close": 100})
+    monkeypatch.setattr(tool_executor.tools, "quote", lambda symbol: {"close": 100})
     saved = []
     historical_report = report()
     historical_report["summary"] = "Long historical report. " * 300
-    agent.Agent(settings(tmp_path)).run(
+    agent.AgentOrchestrator(settings(tmp_path)).run(
         body(),
         history=[{
             "id": 1, "created_at": "2026-11-08", "request": {"question": "Compare VTI"},
@@ -656,10 +714,10 @@ def test_context_retry_records_distinct_attempts_without_spending_another_iterat
 def test_manager_rejects_rewriting_saved_history(tmp_path, change):
     store, cid, tid, state = managed_execution(tmp_path)
     manager = store.executions
-    record = manager.start_step(
+    record = manager.state_manager.start_step(
         state, kind="tool", name="yahoo_quote", iteration=1, logical_key="quote"
     )
-    manager.finish_step(
+    manager.state_manager.finish_step(
         state, record, result={"close": 100},
         error=ExecutionError(error_type="Example", message="Saved error"),
     )
@@ -683,11 +741,11 @@ def test_manager_rejects_rewriting_saved_history(tmp_path, change):
 def test_restart_and_resume_preserve_finished_records_and_retry_unfinished_attempts(tmp_path):
     store, cid, tid, state = managed_execution(tmp_path)
     manager = store.executions
-    finished = manager.start_step(
+    finished = manager.state_manager.start_step(
         state, kind="model", name="test", iteration=1, logical_key="model:1"
     )
-    manager.finish_step(state, finished, result={"tool_calls": []})
-    unfinished = manager.start_step(
+    manager.state_manager.finish_step(state, finished, result={"tool_calls": []})
+    unfinished = manager.state_manager.start_step(
         state, kind="tool", name="yahoo_quote", iteration=1, logical_key="tool:1:0"
     )
     manager.checkpoint(state, lambda state: manager.save(tid, state))
@@ -696,13 +754,13 @@ def test_restart_and_resume_preserve_finished_records_and_retry_unfinished_attem
     assert records["status"] == "interrupted"
     assert [record["status"] for record in records["records"]] == ["completed", "interrupted"]
     recovered = restarted.resume(cid, tid)
-    retry = restarted.start_step(
+    retry = restarted.state_manager.start_step(
         recovered, kind="tool", name="yahoo_quote", iteration=1, logical_key="tool:1:0"
     )
     assert retry.id != unfinished.id
     assert retry.attempt == 2
     assert recovered.records[0] == finished
-    restarted.finish_step(recovered, retry, result={"close": 100})
+    restarted.state_manager.finish_step(recovered, retry, result={"close": 100})
     restarted.checkpoint(recovered, lambda state: restarted.save(tid, state))
     assert restarted.execution(cid, tid)["step_states"] == {
         "pending": 0, "running": 0, "completed": 2, "failed": 0,
@@ -713,8 +771,12 @@ def test_restart_and_resume_preserve_finished_records_and_retry_unfinished_attem
 def test_legacy_checkpoint_adoption_is_stable_and_does_not_invent_steps(tmp_path):
     store, cid, tid, state = managed_execution(tmp_path)
     payload = state.model_dump()
-    for field in ("status", "plans", "records", "errors", "checkpoint_sequence"):
+    for field in (
+        "status", "plans", "records", "errors", "checkpoint_sequence", "financial_context_attempted",
+        "tool_approval", "denied_tool_calls",
+    ):
         payload.pop(field)
+    payload["request"].pop("allow_tool_approval")
     with store._db() as db:
         db.execute(
             "INSERT INTO executions VALUES(?,?,?)",
@@ -723,6 +785,8 @@ def test_legacy_checkpoint_adoption_is_stable_and_does_not_invent_steps(tmp_path
     store.finish(tid, error="Interrupted")
     manager = store.executions
     recovered = manager.resume(cid, tid)
+    assert not recovered.financial_context_attempted
+    assert recovered.tool_approval is None and recovered.denied_tool_calls == []
     assert recovered.plans[0].reason == "legacy_checkpoint_adoption"
     assert recovered.records == []
     manager.checkpoint(recovered, lambda state: manager.save(tid, state))
@@ -766,7 +830,7 @@ def test_execution_records_endpoint_is_authorized_scoped_and_excludes_context(
     fake_provider(monkeypatch, iter([
         action("yahoo_quote", {"symbol": "VTI"}), action("submit_report", report()),
     ]))
-    monkeypatch.setattr(agent.tools, "quote", lambda symbol: {"close": 100})
+    monkeypatch.setattr(tool_executor.tools, "quote", lambda symbol: {"close": 100})
     with TestClient(create_app(settings(tmp_path)), base_url="http://localhost") as client:
         headers = {"X-Session-Token": client.get("/api/session").json()["token"]}
         cid = client.post(
@@ -794,8 +858,8 @@ def test_successful_report_skips_trailing_tool_records(monkeypatch, tmp_path):
     final["tool_calls"].extend(action("yahoo_quote", {"symbol": "BND"}, "unused")["tool_calls"])
     fake_provider(monkeypatch, iter([action("yahoo_quote", {"symbol": "VTI"}), final]))
     quotes, saved = [], []
-    monkeypatch.setattr(agent.tools, "quote", lambda symbol: quotes.append(symbol) or {"close": 100})
-    agent.Agent(settings(tmp_path)).run(
+    monkeypatch.setattr(tool_executor.tools, "quote", lambda symbol: quotes.append(symbol) or {"close": 100})
+    agent.AgentOrchestrator(settings(tmp_path)).run(
         body(), checkpoint=lambda state: saved.append(state.model_copy(deep=True))
     )
     assert quotes == ["VTI"]

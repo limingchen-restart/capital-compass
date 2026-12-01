@@ -9,13 +9,14 @@ import typer
 import uvicorn
 from pydantic import ValidationError
 
-from capital_compass.agent import Agent
-from capital_compass.config import Settings
-from capital_compass.errors import upstream_message
-from capital_compass.providers import Provider, require_local_provider
-from capital_compass.schemas import ResearchRequest
-from capital_compass.settings_store import load_runtime_settings
-from capital_compass.web import create_app
+from capital_compass.api.web import create_app
+from capital_compass.configuration.config import Settings
+from capital_compass.configuration.settings_store import load_runtime_settings
+from capital_compass.core.errors import upstream_message
+from capital_compass.core.schemas import ResearchRequest
+from capital_compass.integrations.providers import Provider, require_local_provider
+from capital_compass.runtime.agent_orchestrator import AgentOrchestrator as Agent
+from capital_compass.runtime.execution_state import ExecutionState
 
 app = typer.Typer(help="CapitalCompass: read-only investment research. No trade execution.")
 
@@ -55,9 +56,11 @@ def research(
     risk_tolerance: str = "medium",
     horizon_years: int = 5,
     include_portfolio: bool = False,
+    include_financial_data: bool = False,
     consent_remote: bool = False,
     consent_search: bool = False,
     compact_context: bool = False,
+    tool_approval: bool = False,
 ):
     """Research with local Ollama; print a structured report (remote models are disabled)."""
     logging.basicConfig(level=logging.INFO)
@@ -72,12 +75,35 @@ def research(
             risk_tolerance=risk_tolerance,
             horizon_years=horizon_years,
             include_portfolio=include_portfolio,
+            include_financial_data=include_financial_data,
             consent_remote=consent_remote,
             consent_search=consent_search,
             compact_context=compact_context,
+            allow_tool_approval=tool_approval,
         )
-        typer.echo(json.dumps(Agent(settings).run(request), indent=2))
-    except (ValidationError, ValueError, httpx.HTTPError) as exc:
+        saved_state: ExecutionState | None = None
+        def checkpoint(state: ExecutionState):
+            nonlocal saved_state
+            saved_state = state.model_copy(deep=True)
+
+        agent = Agent(settings)
+        result = agent.run(request, checkpoint=checkpoint)
+        while result.get("status") == "waiting_approval":
+            approval = result["approval"]
+            typer.echo(f"Tool approval required: {approval['call']['function']['name']}")
+            typer.echo(json.dumps({
+                "scopes": approval["scopes"],
+                "arguments": json.loads(approval["call"]["function"]["arguments"]),
+            }, indent=2))
+            approved = typer.confirm("Approve this exact call?", default=False)
+            state = saved_state
+            if state is None or state.tool_approval is None:
+                raise ValueError("Tool approval has no recoverable execution state.")
+            state.tool_approval.decision = "approved" if approved else "denied"
+            state.status = "running"
+            result = agent.run(request, resume=state, checkpoint=checkpoint)
+        typer.echo(json.dumps(result, indent=2))
+    except (ValidationError, ValueError, httpx.HTTPError, TimeoutError) as exc:
         if isinstance(exc, httpx.HTTPError):
             detail = upstream_message(exc, settings)
         elif isinstance(exc, ValidationError):

@@ -2,6 +2,7 @@ import logging
 import secrets
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Lock, RLock
@@ -12,17 +13,14 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
+from yfinance.exceptions import YFException
 
-from capital_compass.agent import Agent
-from capital_compass.brokers import Broker
-from capital_compass.cancellation import RunControl, RunStopped
-from capital_compass.config import Settings
-from capital_compass.errors import upstream_message
-from capital_compass.execution import ExecutionState
-from capital_compass.execution_manager import ExecutionNotFound
-from capital_compass.history import ConversationNotFound, ExecutionConflict, History
-from capital_compass.providers import Provider, require_local_provider
-from capital_compass.schemas import (
+from capital_compass.api.finance_api import register_finance
+from capital_compass.configuration.config import Settings
+from capital_compass.configuration.settings_store import SettingsStore
+from capital_compass.core.errors import upstream_message
+from capital_compass.core.schemas import (
+    ApprovalDecision,
     AppSettingsUpdate,
     ChatRequest,
     ExchangeRequest,
@@ -31,9 +29,17 @@ from capital_compass.schemas import (
     ResearchRequest,
     StopRequest,
 )
-from capital_compass.settings_store import SettingsStore
+from capital_compass.data.finance import FinanceStore
+from capital_compass.data.history import ConversationNotFound, ExecutionConflict, History
+from capital_compass.integrations.brokers import Broker
+from capital_compass.integrations.providers import Provider, require_local_provider
+from capital_compass.runtime.agent_orchestrator import AgentOrchestrator as Agent
+from capital_compass.runtime.cancellation import RunControl, RunStopped
+from capital_compass.runtime.checkpoint_store import ExecutionNotFound
+from capital_compass.runtime.execution_state import ExecutionState
+from capital_compass.services.monitoring import Monitor
 
-STATIC = Path(__file__).parent / "static"
+STATIC = Path(__file__).parents[1] / "static"
 logger = logging.getLogger(__name__)
 
 
@@ -42,7 +48,20 @@ def create_app(
 ) -> FastAPI:
     load_saved = settings is None if load_saved_settings is None else load_saved_settings
     settings = settings or Settings()
-    app = FastAPI(title="CapitalCompass", docs_url=None, redoc_url=None, openapi_url=None)
+    history = History(settings.history_db_path)
+    finance_store = FinanceStore(history)
+    monitor = Monitor(finance_store)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        monitor.start()
+        try:
+            yield
+        finally:
+            monitor.stop()
+
+    app = FastAPI(title="CapitalCompass", docs_url=None, redoc_url=None,
+                  openapi_url=None, lifespan=lifespan)
     token = secrets.token_urlsafe(32)
     research_lock = Lock()
     activity_lock = RLock()
@@ -67,10 +86,9 @@ def create_app(
                 }
             )
             activity["events"] = activity["events"][-200:]
-            if stage in ("completed", "failed", "stopping", "stopped"):
+            if stage in ("completed", "failed", "stopping", "stopped", "waiting_approval"):
                 activity["status"] = stage
 
-    history = History(settings.history_db_path)
     executions = history.executions
     configuration = SettingsStore(settings, history, load_saved=load_saved)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
@@ -95,6 +113,14 @@ def create_app(
                 403,
                 "Local session expired or invalid. Refresh this page after restarting the server.",
             )
+
+    register_finance(app, finance_store, monitor, authorize, configuration, research_lock)
+
+    @app.exception_handler(YFException)
+    @app.exception_handler(TimeoutError)
+    async def market_error(request: Request, exc: YFException):
+        logger.warning("request=%s error_type=%s", request.url.path, type(exc).__name__)
+        return JSONResponse({"detail": "Market data is unavailable. Retry later."}, status_code=502)
 
     @app.exception_handler(ValueError)
     async def value_error(request: Request, exc: ValueError):
@@ -226,6 +252,8 @@ def create_app(
     @app.post("/api/research", dependencies=[Depends(authorize)])
     def research(body: ResearchRequest):
         require_local_provider(body.provider)
+        if body.allow_tool_approval:
+            raise ValueError("Dynamic approvals require a persisted /api/chat conversation.")
         if not research_lock.acquire(blocking=False):
             raise HTTPException(409, "Research already running. Wait for it to finish.")
         try:
@@ -282,7 +310,27 @@ def create_app(
 
     @app.post("/api/conversations/{conversation_id}/stop", dependencies=[Depends(authorize)])
     def stop_conversation(conversation_id: str, body: StopRequest):
-        history.get(conversation_id)
+        conversation = history.get(conversation_id)
+        waiting = any(
+            turn["id"] == body.turn_id and turn["status"] == "waiting_approval"
+            for turn in conversation["turns"]
+        )
+        if waiting:
+            if not research_lock.acquire(blocking=False):
+                raise HTTPException(409, "Research already running. Wait for it to finish.")
+            try:
+                if executions.execution(conversation_id, body.turn_id)["status"] != "waiting_approval":
+                    raise HTTPException(409, "This turn is no longer waiting. Refresh its activity.")
+                executions.stop(body.turn_id)
+                with activity_lock:
+                    if (
+                        activity["conversation_id"] == conversation_id
+                        and activity["turn_id"] == body.turn_id
+                    ):
+                        publish_activity("stopped", "Research stopped by user.")
+                return {"status": "stopped", "turn_id": body.turn_id}
+            finally:
+                research_lock.release()
         with activity_lock:
             if (
                 activity["conversation_id"] != conversation_id
@@ -341,6 +389,31 @@ def create_app(
             if unfinished:
                 publish_activity("failed", "Research failed. See the reply error for details.")
 
+    @app.post(
+        "/api/conversations/{conversation_id}/turns/{turn_id}/approval",
+        dependencies=[Depends(authorize)],
+    )
+    def decide_approval(conversation_id: str, turn_id: int, body: ApprovalDecision):
+        if not research_lock.acquire(blocking=False):
+            raise HTTPException(409, "Research already running. Wait for it to finish.")
+        try:
+            conversation = history.get(conversation_id)
+            require_local_provider(conversation["provider"])
+            state = executions.decide_approval(
+                conversation_id, turn_id, body.approval_id, body.approved,
+            )
+            prior = [
+                turn for turn in conversation["turns"]
+                if turn["status"] == "completed" and turn["id"] < turn_id
+                and turn["id"] > conversation["context_after_turn"]
+            ]
+            return execute_turn(
+                configuration.snapshot(), state.request, prior, conversation_id, turn_id, state,
+            )
+        finally:
+            finish_activity(conversation_id)
+            research_lock.release()
+
     def execute_turn(
         snapshot: Settings, request: ResearchRequest, prior: list[dict],
         conversation_id: str, turn_id: int, resume: ExecutionState | None = None,
@@ -372,10 +445,16 @@ def create_app(
             result = Agent(snapshot).run(
                 request, history=prior, progress=publish_activity, control=control,
                 checkpoint=checkpoint, resume=resume,
-                execution_manager=executions,
+                checkpoint_store=executions,
             )
             with activity_lock:
                 control.check()
+                if result.get("status") == "waiting_approval":
+                    publish_activity("waiting_approval", "Approve or deny the requested tool in chat.")
+                    return {
+                        "conversation_id": conversation_id, "turn_id": turn_id,
+                        "status": "waiting_approval", "approval": result["approval"], "result": None,
+                    }
                 executions.finish(turn_id, result=result)
                 publish_activity("completed", "Research report saved.")
         except RunStopped:
@@ -386,7 +465,7 @@ def create_app(
                 "conversation_id": conversation_id, "turn_id": turn_id,
                 "status": "stopped", "result": None,
             }
-        except (ValueError, httpx.HTTPError) as exc:
+        except (ValueError, httpx.HTTPError, TimeoutError) as exc:
             if control.cancelled.is_set():
                 failure_recorded = True
                 executions.finish(turn_id, error="Stopped by user.", stopped=True)
@@ -417,11 +496,11 @@ def create_app(
         try:
             snapshot = configuration.snapshot()
             conversation = history.get(body.conversation_id)
-            if (body.provider, body.model) != (conversation["provider"], conversation["model"]):
+            if body.provider != conversation["provider"]:
                 raise HTTPException(
                     409,
-                    "Start a new chat to change provider or model. Saved context stays "
-                    "with the provider/model selected for this conversation.",
+                    "Start a new chat to change provider. Saved context stays "
+                    "with the provider selected for this conversation.",
                 )
             if body.provider == "remote" and not body.consent_remote:
                 raise ValueError(

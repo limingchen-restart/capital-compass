@@ -6,14 +6,19 @@ import pytest
 from fastapi.testclient import TestClient
 from keyring.errors import KeyringError
 
-from capital_compass import secure_storage, web
-from capital_compass.brokers import Broker
-from capital_compass.config import SECRET_FIELDS, Settings
-from capital_compass.execution import ExecutionConfig, ExecutionState
-from capital_compass.history import ExecutionConflict, History
-from capital_compass.schemas import AppSettingsUpdate, ModelPreference, ResearchRequest
-from capital_compass.secure_storage import CredentialStore, HistoryCipher, StorageProtectionError
-from capital_compass.settings_store import SettingsStore
+from capital_compass.api import web
+from capital_compass.configuration.config import SECRET_FIELDS, Settings
+from capital_compass.configuration.settings_store import SettingsStore
+from capital_compass.core.schemas import AppSettingsUpdate, ModelPreference, ResearchRequest
+from capital_compass.data.history import ExecutionConflict, History
+from capital_compass.integrations.brokers import Broker
+from capital_compass.runtime.execution_state import ExecutionConfig, ExecutionState
+from capital_compass.security import secure_storage
+from capital_compass.security.secure_storage import (
+    CredentialStore,
+    HistoryCipher,
+    StorageProtectionError,
+)
 
 
 def saved_result(summary="Private portfolio report"):

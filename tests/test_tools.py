@@ -2,7 +2,7 @@ from datetime import UTC, datetime
 
 import pandas as pd
 
-from capital_compass import tools
+from capital_compass.integrations import tools
 
 
 def test_latest_trading_close_is_usable_on_weekend(monkeypatch):

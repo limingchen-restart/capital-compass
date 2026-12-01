@@ -6,9 +6,9 @@ import httpx
 from keyring.errors import KeyringError
 from pydantic import SecretStr, ValidationError
 
-from capital_compass.config import Settings
-from capital_compass.schemas import StrictModel
-from capital_compass.secure_storage import credentials as keyring
+from capital_compass.configuration.config import Settings
+from capital_compass.core.schemas import StrictModel
+from capital_compass.security.secure_storage import credentials as keyring
 
 
 class SavedBroker(StrictModel):

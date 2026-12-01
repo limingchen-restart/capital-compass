@@ -14,6 +14,16 @@ Azure authentication descriptions below document the retained implementation
 and prior disclosures, not capabilities available in the current local-only mode.
 Market-data, search and broker requests may still leave your computer.
 
+Manual financial records and scheduled monitoring are also supported. Records
+are confirmed by the user, stored in separate encrypted SQLite tables and
+retrieved by the agent only after approval of its exact tool call, or the turn's
+optional **Manual financial data** preapproval. Browser chats show the tool,
+arguments and source scope with Approve/Deny controls before protected operations.
+Read plans require approval before any listed step runs. Approval applies only to
+that call unless a source was explicitly preapproved for the whole message.
+Previously saved reports can still contain personal facts when that permission
+is off; use **Clear context** to exclude prior conversation turns.
+
 ## Information handled by the application
 
 The app handles your questions, investment preferences, model/provider choices,
@@ -43,6 +53,8 @@ not implemented in this release.
   execution viewer/API can display these records, including financial tool data. Failed runs
   can therefore retain financial data even without a completed report. These
   checkpoints support explicit resume and are deleted with their conversation.
+  Waiting approval requests and decisions are encrypted in those checkpoints and
+  survive restart. Denied calls do not retrieve their protected data.
   Separate provider reasoning fields and API/broker credentials are not checkpointed.
 * Sensitive history fields use authenticated AES-256-GCM encryption with a
   per-database key in approved OS credential storage. IDs, timestamps, status,
@@ -54,6 +66,19 @@ not implemented in this release.
   migration or deletion; use a new `HISTORY_DB_PATH`.
 * A portfolio snapshot used for research can be saved inside a report's evidence.
   Viewing holdings alone does not create a separate app holdings cache.
+* Confirmed manual profiles, accounts/cash, assets, liabilities, open lots,
+  transactions and goals use separate protected financial-document tables in the
+  same SQLite database. The financial decision journal retains original reports
+  and evidence, clarifications, separately observed outcomes and monitoring
+  reports. Completed CLI analyses are journaled too. These records survive
+  conversation deletion and have no automatic expiration. Saving a replacement
+  financial snapshot does not erase previously journaled evidence.
+* Opt-in monitoring retains watchlist thresholds, scheduling/deduplication state,
+  public-price snapshots and optional portfolio-health reports. It runs only while
+  the local server is running. Symbols go to Yahoo, SEC and FRED public-data
+  endpoints; financial balances and identifiers are not added to public queries.
+  SEC requests include the contact email explicitly configured in `SEC_USER_AGENT`.
+  Monitoring results are local journal entries, not emails or push notifications.
 * Saved connection settings, API keys, broker tokens/labels and history encryption
   keys require a directly selected Windows Credential Manager, macOS Keychain,
   Secret Service or KWallet backend. Plaintext, fallback and chained keyring
@@ -66,7 +91,8 @@ not implemented in this release.
   Settings does not remove separate copies in `.env`, environment variables,
   backups or another provider's storage.
 * **Clear context** keeps visible chat history and execution records, but excludes
-  all earlier turns from subsequent research and disables resuming those runs.
+  all earlier turns from subsequent research, disables resuming those runs, and
+  expires their pending tool approvals.
   It does not erase stored snapshots or backups. Turning off **Use portfolio**
   only disables a new fetch; use Clear context or New chat to leave prior
   portfolio context behind, and Delete chat to remove the saved conversation.
@@ -89,7 +115,7 @@ Local inference does not mean the application is entirely offline.
 | Local Ollama endpoint | Current question, selected preferences, bounded prior successful chat context, and any included portfolio snapshot or tool evidence | Local-model research |
 | Configured remote model endpoint | The corresponding model context, which can include financial information, plus authentication credentials | Remote-model research requires explicit remote consent |
 | Yahoo Finance | Requested symbols and ordinary network/request information | Market-data tools; these may run with either model provider |
-| Tavily | Validated ticker/topic search queries, API credentials and ordinary request information | Web search requires per-message opt-in |
+| Tavily | Validated ticker/topic search queries, API credentials and ordinary request information | Exact-call approval or optional per-message Web search preapproval |
 | Plaid and the connected institution | Connection/login information in Plaid's flow; API credentials/tokens and requests for institution/account information | Connecting, refreshing, viewing holdings, disconnecting, or authorized portfolio research |
 | Microsoft identity services/Azure CLI | Authentication-related information under your Azure CLI account | Azure CLI authentication, if selected |
 
@@ -126,7 +152,8 @@ information. Review the terms for your exact provider/account configuration:
 * Use a local model to avoid intentionally sending model context to a remote
   inference endpoint. Yahoo, search, broker and authentication requests may
   still leave your computer.
-* Leave Web search and Use portfolio off when not needed. Connecting/viewing a
+* Leave source preapproval checkboxes off to approve or deny each protected call.
+  Deny Web search or broker calls when not needed. Connecting/viewing a
   broker alone does not authorize sending fresh holdings to a model.
 * Earlier reports or portfolio snapshots can remain in conversation context
   even with Use portfolio off. Start a new chat to leave that context behind.
