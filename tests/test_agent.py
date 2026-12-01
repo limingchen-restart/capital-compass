@@ -314,13 +314,17 @@ def test_invalid_json_protocol_gets_one_repair_not_eight_prose_retries(
         assert modes == [True, True]
 
 
-@pytest.mark.parametrize("invalid_field", ["citation", "action"])
+@pytest.mark.parametrize("invalid_field", ["citation", "fact_citation", "action"])
 def test_json_actions_still_validate_and_repair_reports(monkeypatch, invalid_field):
     invalid_report = report(["s1_1"])
     if invalid_field == "citation":
         invalid_report["suggestions"][0]["source_ids"] = ["unknown"]
+    elif invalid_field == "fact_citation":
+        invalid_report["facts"] = [{"text": "Unsupported portfolio claim.",
+                                    "source_ids": ["invented_portfolio"]}]
     else:
         invalid_report["suggestions"][0]["action"] = "buy"
+    feedback_seen = []
     responses = iter([
         call("yahoo_quote", {"symbol": "VTI"}),
         call("submit_report", invalid_report),
@@ -335,6 +339,8 @@ def test_json_actions_still_validate_and_repair_reports(monkeypatch, invalid_fie
             pass
 
         def complete(self, model, messages, tools, *, structured_tools=False):
+            if messages[-1]["role"] == "tool":
+                feedback_seen.append(json.loads(messages[-1]["content"]))
             return next(responses)
 
     monkeypatch.setattr(planner, "Provider", FakeProvider)
@@ -342,8 +348,42 @@ def test_json_actions_still_validate_and_repair_reports(monkeypatch, invalid_fie
     result = agent.AgentOrchestrator(Settings(_env_file=None, max_agent_steps=4)).run(request())
     assert result["report"]["suggestions"][0]["source_ids"] == ["s1_1"]
     assert result["tool_errors"][0]["error_type"] == (
-        "ValueError" if invalid_field == "citation" else "ValidationError"
+        "ValidationError" if invalid_field == "action" else "ValueError"
     )
+    feedback = feedback_seen[-1]
+    assert feedback["valid_source_ids"] == ["s1_1"]
+    assert "only for claims actually supported" in feedback["repair_instruction"]
+    assert "relabel unsupported portfolio claims" in feedback["repair_instruction"]
+    assert len(result["evidence"]) == 1
+
+
+def test_report_rejected_before_research_instructs_model_to_retrieve_evidence(monkeypatch):
+    responses = iter([
+        call("submit_report", report(["invented_portfolio"])),
+        call("yahoo_quote", {"symbol": "VTI"}),
+        call("submit_report", report(["s2_1"])),
+    ])
+    feedback_seen = []
+
+    class Provider:
+        def __init__(self, *args):
+            pass
+
+        def validate_model(self, model, *, structured_tools=False):
+            pass
+
+        def complete(self, model, messages, tools, *, structured_tools=False):
+            if messages[-1]["role"] == "tool":
+                feedback_seen.append(json.loads(messages[-1]["content"]))
+            return next(responses)
+
+    monkeypatch.setattr(planner, "Provider", Provider)
+    monkeypatch.setattr(tool_executor.tools, "quote", lambda symbol: {"close": 100})
+    result = agent.AgentOrchestrator(Settings(_env_file=None, max_agent_steps=4)).run(request())
+    feedback = feedback_seen[0]
+    assert feedback["valid_source_ids"] == []
+    assert "retrieve evidence before submitting another report" in feedback["repair_instruction"]
+    assert result["report"]["suggestions"][0]["source_ids"] == ["s2_1"]
 
 
 def test_json_mode_does_not_authorize_search_without_consent(monkeypatch):

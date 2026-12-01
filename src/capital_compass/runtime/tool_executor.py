@@ -552,7 +552,6 @@ class ToolExecutor:
             }
             if name == "submit_report":
                 state.last_report_issues = issues
-                result["valid_source_ids"] = list(state.evidence)
         else:
             logger.warning(
                 "run=%s tool=%s error_type=%s", state.run_id, safe_name, type(exc).__name__,
@@ -566,6 +565,16 @@ class ToolExecutor:
                 or name in self.financial.tools else "Tool or report validation failed.",
                 "error_type": type(exc).__name__,
             }
+        if name == "submit_report":
+            result["valid_source_ids"] = list(state.evidence)
+            result["repair_instruction"] = (
+                "Correct the reported validation error. Cite only valid_source_ids from this "
+                "feedback, and only for claims actually supported by that evidence. Never "
+                "invent source IDs or relabel unsupported portfolio claims as market evidence. "
+                "Remove unsupported claims or retrieve the missing evidence through an "
+                "available tool, requesting approval when needed. If valid_source_ids is empty, "
+                "retrieve evidence before submitting another report."
+            )
         state.tool_errors.append({"tool": safe_name, **result})
         notify(
             "retry", f"{safe_name} failed or returned invalid data; sending repair feedback "
