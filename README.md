@@ -491,7 +491,10 @@ agent loop, model/tools, storage, cancellation and trust boundaries.
   without echoing input values. Repeated invalid reports fail explicitly rather
   than being coerced or replaced with a success-shaped empty report.
 * Bounded agent loop, maximum eight tool calls per step, upstream timeouts.
-* Evidence registry; reports cannot cite unknown or failed source IDs.
+* Evidence registry; reports cannot cite unknown or failed source IDs. All rejected
+  reports receive the current valid source IDs and repair guidance. Unsupported
+  claims must be removed or backed by retrieved evidence, not relabeled with an
+  unrelated quote's source ID.
 * Follow-up conversation context, opt-in fresh portfolio and external-search permissions.
 * Metadata-only Python logging with run IDs; explicit tool failures in reports.
 * FastAPI single-user loopback boundary, host/origin validation and per-process
