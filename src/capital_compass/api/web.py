@@ -1,3 +1,5 @@
+import asyncio
+import json
 import logging
 import secrets
 import sqlite3
@@ -10,7 +12,7 @@ from threading import Lock, RLock
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from yfinance.exceptions import YFException
@@ -65,6 +67,7 @@ def create_app(
     token = secrets.token_urlsafe(32)
     research_lock = Lock()
     activity_lock = RLock()
+    activity_listeners: set[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
     activity = {
         "conversation_id": None,
         "turn_id": None,
@@ -88,6 +91,8 @@ def create_app(
             activity["events"] = activity["events"][-200:]
             if stage in ("completed", "failed", "stopping", "stopped", "waiting_approval"):
                 activity["status"] = stage
+            for loop, changed in activity_listeners:
+                loop.call_soon_threadsafe(changed.set)
 
     executions = history.executions
     configuration = SettingsStore(settings, history, load_saved=load_saved)
@@ -275,9 +280,10 @@ def create_app(
         return history.get(conversation_id)
 
     @app.get("/api/conversations/{conversation_id}/activity", dependencies=[Depends(authorize)])
-    def conversation_activity(conversation_id: str):
+    def conversation_activity(conversation_id: str, request: Request):
         history.get(conversation_id)
-        with activity_lock:
+
+        def snapshot():
             if activity["conversation_id"] != conversation_id:
                 return {"turn_id": None, "status": "idle", "events": []}
             return {
@@ -285,6 +291,36 @@ def create_app(
                 "status": activity["status"],
                 "events": list(activity["events"]),
             }
+
+        if "text/event-stream" not in request.headers.get("accept", ""):
+            with activity_lock:
+                return snapshot()
+
+        async def events():
+            changed = asyncio.Event()
+            listener = (asyncio.get_running_loop(), changed)
+            with activity_lock:
+                activity_listeners.add(listener)
+            try:
+                while True:
+                    with activity_lock:
+                        changed.clear()
+                        data = snapshot()
+                    yield f"event: activity\ndata: {json.dumps(data)}\n\n"
+                    while True:
+                        try:
+                            await asyncio.wait_for(changed.wait(), timeout=15)
+                            break
+                        except TimeoutError:
+                            yield ": heartbeat\n\n"
+            finally:
+                with activity_lock:
+                    activity_listeners.remove(listener)
+
+        return StreamingResponse(
+            events(), media_type="text/event-stream",
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        )
 
     @app.delete("/api/conversations/{conversation_id}", dependencies=[Depends(authorize)])
     def delete_conversation(conversation_id: str):
