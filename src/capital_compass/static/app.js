@@ -128,7 +128,8 @@ function startActivity(conversationId, previousTurnId, onComplete = null) {
   stopRequested = false;
   updateWorkspace();
   let stopped = false;
-  let pollTimer;
+  const controller = new AbortController();
+  let reconnectTimer;
   let lastEventId = 0;
   let lastEvent = null;
   const started = Date.now();
@@ -175,36 +176,81 @@ function startActivity(conversationId, previousTurnId, onComplete = null) {
     tick();
   }
   const path = `/api/conversations/${encodeURIComponent(conversationId)}/activity`;
-  async function poll() {
+  async function receive(data) {
+    if (stopped) return;
+    render(data);
+    status("activity-warning");
+    if (onComplete && data.turn_id > previousTurnId
+        && ["completed", "failed", "stopped", "waiting_approval"].includes(data.status)) {
+      await monitor.finish(data.status === "completed", data.status === "stopped",
+        data.status === "waiting_approval");
+      await onComplete(data);
+    }
+  }
+  async function stream() {
     try {
-      const data = await api(path, { signal: AbortSignal.timeout(5000) });
-      if (stopped) return;
-      render(data);
-      status("activity-warning");
-      if (onComplete && data.turn_id > previousTurnId
-          && ["completed", "failed", "stopped", "waiting_approval"].includes(data.status)) {
-        await monitor.finish(data.status === "completed", data.status === "stopped");
-        await onComplete(data);
+      // Fetch preserves header-based authentication without putting tokens in URLs.
+      const response = await fetch(path, {
+        headers: { Accept: "text/event-stream", "X-Session-Token": sessionToken },
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        const data = await response.json();
+        throw new Error(data.detail || `Activity stream failed (${response.status}).`);
+      }
+      if (!response.headers.get("content-type")?.includes("text/event-stream") || !response.body) {
+        throw new Error("The server did not return an activity event stream.");
+      }
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      try {
+        while (!stopped) {
+          const { value, done } = await reader.read();
+          if (done) throw new Error("Activity stream disconnected.");
+          buffer += decoder.decode(value, { stream: true });
+          let boundary;
+          while ((boundary = buffer.indexOf("\n\n")) !== -1) {
+            const frame = buffer.slice(0, boundary);
+            buffer = buffer.slice(boundary + 2);
+            const lines = frame.split("\n");
+            if (lines.includes("event: activity")) {
+              const payload = lines.filter((line) => line.startsWith("data:"))
+                .map((line) => line.slice(5).trimStart()).join("\n");
+              await receive(JSON.parse(payload));
+            }
+          }
+        }
+      } finally {
+        await reader.cancel();
+        reader.releaseLock();
       }
     } catch (error) {
-      if (!stopped) status("activity-warning", `Live updates unavailable: ${error.message}`, true);
+      if (!stopped) status("activity-warning",
+        `Live updates unavailable: ${error.message} Reconnecting...`, true);
     } finally {
-      if (!stopped) pollTimer = setTimeout(poll, 1000);
+      if (!stopped) reconnectTimer = setTimeout(stream, 1000);
     }
   }
   tick();
   const clock = setInterval(tick, 1000);
   $("chat-scroll").scrollTop = $("chat-scroll").scrollHeight;
   const monitor = {
-    async finish(success, stoppedByUser = false) {
+    async finish(success, stoppedByUser = false, waitingApproval = false) {
       stopped = true;
-      clearTimeout(pollTimer);
+      controller.abort();
+      clearTimeout(reconnectTimer);
       clearInterval(clock);
-      try { render(await api(path, { signal: AbortSignal.timeout(5000) })); }
-      catch (error) { status("activity-warning", `Could not refresh final activity: ${error.message}`, true); }
       $("activity-panel").dataset.running = "false";
       const cancelled = stoppedByUser || lastEvent?.stage === "stopped";
-      const awaitingApproval = lastEvent?.stage === "waiting_approval";
+      const awaitingApproval = waitingApproval || (!success && !cancelled
+        && lastEvent?.stage === "waiting_approval");
+      if (success || cancelled || awaitingApproval) {
+        status("activity-warning");
+        $("activity-current").textContent = awaitingApproval
+          ? "Approve or deny the requested tool in chat."
+          : cancelled ? "Research stopped by user." : "Research report saved.";
+      }
       $("activity-title").textContent = awaitingApproval ? "Waiting for tool approval"
         : cancelled ? "Research stopped" : success ? "Research complete"
         : lastEvent?.stage === "failed" ? "Research failed" : "Request interrupted";
@@ -214,7 +260,7 @@ function startActivity(conversationId, previousTurnId, onComplete = null) {
       tick();
     },
   };
-  poll();
+  stream();
   return monitor;
 }
 
@@ -569,6 +615,7 @@ async function continueExecution(turnId, action, body, progressMessage) {
   let monitor = null;
   let completed = false;
   let stopped = false;
+  let waitingApproval = false;
   status("status", progressMessage);
   try {
     monitor = startActivity(id, turnId - 1);
@@ -576,13 +623,14 @@ async function continueExecution(turnId, action, body, progressMessage) {
       method: "POST", ...(body ? { body: JSON.stringify(body) } : {}),
     });
     stopped = response.status === "stopped";
-    completed = !stopped && response.status !== "waiting_approval";
+    waitingApproval = response.status === "waiting_approval";
+    completed = !stopped && !waitingApproval;
     status("status", stopped ? "Stopped by user."
       : response.status === "waiting_approval" ? "Waiting for your tool approval." : "");
   } catch (error) {
     status("status", error.message, true);
   } finally {
-    if (monitor) await monitor.finish(completed, stopped);
+    if (monitor) await monitor.finish(completed, stopped, waitingApproval);
     try {
       conversation = await api(`/api/conversations/${encodeURIComponent(id)}`);
       renderConversation();
@@ -936,6 +984,7 @@ $("research").onsubmit = async (event) => {
   let activityMonitor = null;
   let completed = false;
   let stoppedByUser = false;
+  let waitingApproval = false;
   status("status", "Researching your question. Local models may take a few minutes.");
   try {
     if (!conversation) {
@@ -952,7 +1001,8 @@ $("research").onsubmit = async (event) => {
     activityMonitor = startActivity(conversation.id, previousTurnId);
     const response = await api("/api/chat", { method: "POST", body: JSON.stringify({ ...request, conversation_id: conversation.id }) });
     stoppedByUser = response.status === "stopped";
-    completed = !stoppedByUser && response.status !== "waiting_approval";
+    waitingApproval = response.status === "waiting_approval";
+    completed = !stoppedByUser && !waitingApproval;
     conversation = await api(`/api/conversations/${encodeURIComponent(conversation.id)}`);
     renderConversation();
     await loadHistory();
@@ -970,7 +1020,7 @@ $("research").onsubmit = async (event) => {
       } catch (reloadError) { status("status", `${error.message} History refresh failed: ${reloadError.message}`, true); }
     }
   } finally {
-    if (activityMonitor) await activityMonitor.finish(completed, stoppedByUser);
+    if (activityMonitor) await activityMonitor.finish(completed, stoppedByUser, waitingApproval);
     activeRun = null;
     setBusy(false);
     focusApprovalOrComposer();

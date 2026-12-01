@@ -281,8 +281,8 @@ expanded/collapsed choice during that run.
 
 While a reply is running, the chat shows a live activity panel with elapsed
 time, the current model step, Yahoo/Tavily/broker tool activity, report
-validation and repair attempts. Updates are polled every second; the timer keeps
-moving while a long model request is pending. A prolonged model wait is labeled
+validation and repair attempts. Updates are pushed over an authenticated SSE
+connection; the timer keeps moving while a long model request is pending. A prolonged model wait is labeled
 explicitly rather than shown as a frozen screen or a fabricated percentage.
 This shows actual execution milestones, **not raw internal model reasoning**.
 It does not make inference faster or prove that a pending model is generating
@@ -294,6 +294,16 @@ It contains no tool arguments, holdings, prompts or raw model output, and is not
 stored in chat history. Reloaded history still contains saved reports and errors.
 If live updates fail, a separate warning appears while the original request
 continues. Losing the browser connection does not cancel server-side research.
+The browser reconnects after stream failures and receives the latest bounded
+snapshot, so missing events do not leave its timeline incomplete.
+
+`GET /api/conversations/{id}/activity` returns SSE when requested with
+`Accept: text/event-stream`. Each `activity` event contains a JSON snapshot with
+`turn_id`, `status`, and `events`. The connection starts with the current snapshot,
+then sends updates on publication and heartbeat comments during idle periods.
+The browser uses streaming `fetch` to retain the `X-Session-Token` header;
+credentials are not placed in URLs. Clients without the SSE Accept header can
+still request a single JSON snapshot for compatibility and initial run discovery.
 
 Use **Stop** in the activity panel to stop the active turn. It cancels the
 pending model HTTP request, prevents further tools/model steps, and saves the

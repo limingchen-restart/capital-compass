@@ -103,6 +103,13 @@ flowchart TB
   directly and prints JSON; it does not automatically save a chat or provide
   the web activity/Stop controls. Completed CLI analyses do save a financial
   journal entry, independently of conversation history.
+* **Live activity:** the authenticated activity route streams SSE snapshots when
+  `Accept: text/event-stream` is supplied (plain JSON remains available for initial
+  discovery and compatibility). Threaded progress callbacks notify event-loop
+  listeners without polling. Each listener sends the latest bounded 200-event
+  snapshot, coalescing rapid updates, with 15-second idle heartbeats and cleanup
+  on disconnect. Streaming fetch preserves session-header authentication; browser
+  reconnects replay current state without cancelling the research worker.
 * **Local inference is not offline research:** Yahoo, optional Tavily search and
   broker operations can still contact external services.
 * **Stored data:** sensitive SQLite fields (questions, titles/model selections,
